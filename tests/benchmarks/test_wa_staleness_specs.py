@@ -37,6 +37,10 @@ def _config() -> dict:
             "gpu_memory_utilization": 0.85,
             "num_gpu_blocks_override": 512,
             "warmup_requests": 0,
+            "enable_prefix_caching": True,
+            "tensor_parallel_size": 1,
+            "prefill_mode": False,
+            "trust_remote_code": False,
             "gpu": {"count": 1, "device": "test-gpu"},
         },
     }

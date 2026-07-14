@@ -6,7 +6,11 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
+import random
+import subprocess
 import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +25,12 @@ from benchmarks.wa_staleness.common import (  # noqa: E402
 
 METHOD_ORDER = ("LRU", "WA-Stale", "WA-Fresh")
 WA_PROFILE_PATH = "/wa_offline_param_path"
+DIAGNOSTIC_ENV_KEYS = (
+    "VLLM_KV_DIAGNOSTICS_ENABLED",
+    "VLLM_KV_DIAGNOSTICS_PATH",
+    "VLLM_KV_DIAGNOSTICS_EXPERIMENT_ID",
+    "VLLM_KV_DIAGNOSTICS_POLICY",
+)
 
 
 def load_json_compatible_yaml(path: Path) -> dict[str, Any]:
@@ -82,6 +92,10 @@ def validate_experiment_config(config: dict[str, Any]) -> dict[str, int]:
         "gpu_memory_utilization",
         "warmup_requests",
         "gpu",
+        "enable_prefix_caching",
+        "tensor_parallel_size",
+        "prefill_mode",
+        "trust_remote_code",
     ):
         _required(runtime, key, "runtime")
     if runtime["seed"] != 42:
@@ -201,6 +215,10 @@ def build_experiment_spec(
         "gpu_memory_utilization": runtime["gpu_memory_utilization"],
         "warmup_requests": runtime["warmup_requests"],
         "gpu": runtime["gpu"],
+        "enable_prefix_caching": runtime["enable_prefix_caching"],
+        "tensor_parallel_size": runtime["tensor_parallel_size"],
+        "prefill_mode": runtime["prefill_mode"],
+        "trust_remote_code": runtime["trust_remote_code"],
         "request_stream": request_stream,
     }
 
@@ -343,17 +361,428 @@ def write_experiment_spec(
     return spec
 
 
+def compare_request_sequences(
+    expected: list[dict[str, Any]], actual: list[dict[str, Any]]
+) -> dict[str, Any]:
+    fields = (
+        "request_id",
+        "input_length",
+        "output_length",
+        "timestamp",
+    )
+    mismatches: list[dict[str, Any]] = []
+    for index, (expected_item, actual_item) in enumerate(zip(expected, actual)):
+        differences = {
+            field: {
+                "expected": expected_item.get(field),
+                "actual": actual_item.get(field),
+            }
+            for field in fields
+            if expected_item.get(field) != actual_item.get(field)
+        }
+        if differences:
+            mismatches.append({"index": index, "differences": differences})
+    if len(expected) != len(actual):
+        mismatches.append(
+            {
+                "field": "request_count",
+                "expected": len(expected),
+                "actual": len(actual),
+            }
+        )
+    checks = {
+        field: (
+            len(expected) == len(actual)
+            and all(
+                expected_item.get(field) == actual_item.get(field)
+                for expected_item, actual_item in zip(expected, actual)
+            )
+        )
+        for field in fields
+    }
+    return {
+        "valid": not mismatches,
+        "expected_request_count": len(expected),
+        "actual_request_count": len(actual),
+        "checks": checks,
+        "mismatches": mismatches,
+    }
+
+
+def _method_slug(method: str) -> str:
+    return method.lower().replace("-", "_")
+
+
+def prepare_method_configs(
+    spec: dict[str, Any],
+    config: dict[str, Any],
+    window_manifest_path: Path,
+    output_dir: Path,
+) -> dict[str, Path]:
+    method_paths: dict[str, Path] = {}
+    diagnostics_enabled = bool(config.get("diagnostics", {}).get("enabled", False))
+    for method in METHOD_ORDER:
+        method_dir = output_dir / "raw" / _method_slug(method)
+        method_dir.mkdir(parents=True, exist_ok=True)
+        method_config = {
+            "schema_version": 1,
+            "method": method,
+            "diagnostic_oracle": spec["methods"][method]["diagnostic_oracle"],
+            "experiment_id": f"{spec['experiment']['name']}:{method}",
+            "execution_config": spec["methods"][method]["execution_config"],
+            "trace_format": config.get("trace_format"),
+            "window_manifest_path": str(window_manifest_path.resolve()),
+            "diagnostics": {
+                "enabled": diagnostics_enabled,
+                "path": str((method_dir / "evictions.jsonl").resolve()),
+            },
+            "artifacts": {
+                "metrics": str((method_dir / "metrics.json").resolve()),
+                "request_audit": str(
+                    (method_dir / "request_consistency.json").resolve()
+                ),
+                "worker_status": str((method_dir / "worker_status.json").resolve()),
+                "log": str((method_dir / "stdout_stderr.log").resolve()),
+            },
+        }
+        # Trace format is an artifact property rather than a user-tunable
+        # runtime option; fill it from the generated spec when omitted.
+        if method_config["trace_format"] is None:
+            method_config["trace_format"] = spec["request_stream"].get(
+                "trace_format"
+            )
+        method_path = method_dir / "method_config.json"
+        dump_json(method_path, method_config)
+        method_paths[method] = method_path
+    return method_paths
+
+
+def _worker_environment(method_config: dict[str, Any]) -> dict[str, str]:
+    environment = dict(os.environ)
+    for key in DIAGNOSTIC_ENV_KEYS:
+        environment.pop(key, None)
+    diagnostics = method_config["diagnostics"]
+    if diagnostics["enabled"]:
+        environment.update(
+            {
+                "VLLM_KV_DIAGNOSTICS_ENABLED": "1",
+                "VLLM_KV_DIAGNOSTICS_PATH": diagnostics["path"],
+                "VLLM_KV_DIAGNOSTICS_EXPERIMENT_ID": method_config[
+                    "experiment_id"
+                ],
+                "VLLM_KV_DIAGNOSTICS_POLICY": method_config["method"],
+            }
+        )
+    return environment
+
+
+def log_indicates_oom(log_text: str) -> bool:
+    lowered = log_text.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "cuda out of memory",
+            "cuda error: out of memory",
+            "torch.outofmemoryerror",
+            "outofmemoryerror",
+        )
+    )
+
+
+def execute_experiment(
+    config_path: Path,
+    window_manifest_path: Path,
+    profile_validity_path: Path,
+    output_dir: Path,
+    *,
+    process_runner: Any = None,
+) -> dict[str, Any]:
+    config = load_json_compatible_yaml(config_path)
+    manifest = json.loads(window_manifest_path.read_text(encoding="utf-8"))
+    config["trace_format"] = manifest["trace"]["format"]
+    validity = json.loads(profile_validity_path.read_text(encoding="utf-8"))
+    spec = build_experiment_spec(config, manifest, validity)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    dump_json(output_dir / "experiment_spec.json", spec)
+    dump_json(output_dir / "spec_consistency_checks.json", spec["consistency_checks"])
+    method_paths = prepare_method_configs(
+        spec, config, window_manifest_path, output_dir
+    )
+    status: dict[str, Any] = {
+        "schema_version": 1,
+        "valid": False,
+        "gpu_execution_performed": False,
+        "methods": {},
+        "blocking_reasons": [],
+    }
+    status_path = output_dir / "experiment_run_status.json"
+    if not spec["profile_gate"]["profile_valid"]:
+        status["blocking_reasons"].append("Profile validity gate failed")
+        dump_json(status_path, status)
+        return status
+    if config["runtime"].get("num_gpu_blocks_override") is None:
+        status["blocking_reasons"].append(
+            "num_gpu_blocks_override is unset; run cache-pressure selection first"
+        )
+        dump_json(status_path, status)
+        return status
+
+    runner = subprocess.run if process_runner is None else process_runner
+    repository_root = Path(__file__).resolve().parents[2]
+    for method in METHOD_ORDER:
+        method_path = method_paths[method]
+        method_config = json.loads(method_path.read_text(encoding="utf-8"))
+        log_path = Path(method_config["artifacts"]["log"])
+        command = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--worker-config",
+            str(method_path.resolve()),
+        ]
+        with log_path.open("w", encoding="utf-8") as log_file:
+            completed = runner(
+                command,
+                cwd=repository_root,
+                env=_worker_environment(method_config),
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        oom = log_indicates_oom(log_text)
+        worker_status_path = Path(method_config["artifacts"]["worker_status"])
+        worker_status = (
+            json.loads(worker_status_path.read_text(encoding="utf-8"))
+            if worker_status_path.exists()
+            else {"valid": False, "blocking_reason": "worker status missing"}
+        )
+        method_status = {
+            "returncode": completed.returncode,
+            "oom": oom,
+            "log": str(log_path),
+            "worker_status": worker_status,
+            "valid": completed.returncode == 0 and not oom and worker_status["valid"],
+        }
+        status["methods"][method] = method_status
+        status["gpu_execution_performed"] = True
+        dump_json(status_path, status)
+        if not method_status["valid"]:
+            reason = (
+                f"{method} encountered OOM; configuration was preserved and stopped"
+                if oom
+                else f"{method} failed; remaining methods were not run"
+            )
+            status["blocking_reasons"].append(reason)
+            break
+
+    status["valid"] = (
+        len(status["methods"]) == len(METHOD_ORDER)
+        and all(item["valid"] for item in status["methods"].values())
+    )
+    dump_json(status_path, status)
+    return status
+
+
+def _worker_argument_list(method_config: dict[str, Any]) -> list[str]:
+    execution = method_config["execution_config"]
+    request_stream = execution["request_stream"]
+    arguments = [
+        "--model",
+        str(execution["model"]),
+        "--tokenizer",
+        str(execution["tokenizer"]),
+        "--revision",
+        str(execution["model_revision"]),
+        "--tokenizer-revision",
+        str(execution["tokenizer_revision"]),
+        "--block-size",
+        str(execution["block_size"]),
+        "--max-model-len",
+        str(execution["max_model_len"]),
+        "--max-num-seqs",
+        str(execution["max_num_seqs"]),
+        "--max-num-batched-tokens",
+        str(execution["max_num_batched_tokens"]),
+        "--gpu-memory-utilization",
+        str(execution["gpu_memory_utilization"]),
+        "--seed",
+        str(execution["seed"]),
+        "--tensor-parallel-size",
+        str(execution["tensor_parallel_size"]),
+        "--qwen-trace-file",
+        str(request_stream["requests_file"]),
+        "--trace-block-size",
+        str(execution["block_size"]),
+        "--filename",
+        method_config["artifacts"]["metrics"],
+    ]
+    if execution["enable_prefix_caching"]:
+        arguments.append("--enable-prefix-caching")
+    if execution["trust_remote_code"]:
+        arguments.append("--trust-remote-code")
+    if execution["prefill_mode"]:
+        arguments.append("--prefill-mode")
+    if method_config["trace_format"] == "raw":
+        arguments.append("--use-raw-token-ids")
+    if execution["num_gpu_blocks_override"] is not None:
+        arguments.extend(
+            [
+                "--num-gpu-blocks-override",
+                str(execution["num_gpu_blocks_override"]),
+            ]
+        )
+    if execution["enable_wa"]:
+        arguments.extend(
+            [
+                "--enable-wa-policy",
+                "--wa-offline-param-path",
+                str(execution["wa_offline_param_path"]),
+            ]
+        )
+    return arguments
+
+
+def _parse_worker_arguments(method_config: dict[str, Any]) -> Any:
+    # Imports stay inside the GPU worker so spec generation and CPU tests do
+    # not import torch/vLLM.
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils import FlexibleArgumentParser
+
+    parser = FlexibleArgumentParser(add_help=False)
+    parser.add_argument("--filename", required=True)
+    parser.add_argument("--qwen-trace-file", required=True)
+    parser.add_argument("--trace-block-size", type=int, required=True)
+    parser.add_argument("--enable-wa-policy", action="store_true")
+    parser.add_argument("--prefill-mode", action="store_true")
+    parser.add_argument("--use-raw-token-ids", action="store_true")
+    parser = EngineArgs.add_cli_args(parser)
+    return parser.parse_args(_worker_argument_list(method_config))
+
+
+def _built_request_records(requests: list[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "request_id": str(request.chat_id),
+            "input_length": request.fixed_prompt_len,
+            "output_length": request.output_len,
+            "timestamp": float(request.origin_ts),
+        }
+        for request in requests
+    ]
+
+
+def run_worker(method_config_path: Path) -> int:
+    method_config = json.loads(method_config_path.read_text(encoding="utf-8"))
+    artifacts = method_config["artifacts"]
+    status_path = Path(artifacts["worker_status"])
+    try:
+        from benchmarks import benchmark_wa
+
+        args = _parse_worker_arguments(method_config)
+        benchmark_wa.PREFILL_MODE = args.prefill_mode
+        benchmark_wa.USE_RAW_TOKEN_IDS = args.use_raw_token_ids
+        random.seed(args.seed)
+        tokenizer = benchmark_wa.AutoTokenizer.from_pretrained(
+            args.tokenizer,
+            revision=args.tokenizer_revision,
+            trust_remote_code=args.trust_remote_code,
+        )
+        model_type = "qwen" if "qwen" in args.model.lower() else "llama"
+        requests = benchmark_wa.RequestsBuilder(tokenizer=tokenizer, args=args).build(
+            workloads=[("qwen", -1)], model_ty=model_type
+        )
+        manifest = json.loads(
+            Path(method_config["window_manifest_path"]).read_text(encoding="utf-8")
+        )
+        expected = manifest["windows"]["evaluation_B"]["requests"]
+        request_audit = compare_request_sequences(
+            expected, _built_request_records(requests)
+        )
+        dump_json(Path(artifacts["request_audit"]), request_audit)
+        if not request_audit["valid"]:
+            dump_json(
+                status_path,
+                {
+                    "valid": False,
+                    "blocking_reason": "Evaluation B request reconstruction mismatch",
+                    "request_audit": artifacts["request_audit"],
+                },
+            )
+            return 3
+
+        outputs, prompt_durations, decode_durations, requests_each_step = (
+            benchmark_wa.run_vllm(requests=requests, args=args)
+        )
+        benchmark_wa.print_metrics(
+            args=args,
+            requests=requests,
+            outputs=outputs,
+            prompt_durations=prompt_durations,
+            decode_durations=decode_durations,
+            requests_each_step=requests_each_step,
+            verbose=False,
+            filename=args.filename,
+        )
+        completed_requests = sum(bool(outputs.get(request.id)) for request in requests)
+        worker_status = {
+            "valid": completed_requests == len(requests),
+            "request_count": len(requests),
+            "completed_request_count": completed_requests,
+            "failed_request_count": len(requests) - completed_requests,
+            "metrics": args.filename,
+        }
+        if not worker_status["valid"]:
+            worker_status["blocking_reason"] = "Not all requests produced output"
+        dump_json(status_path, worker_status)
+        return 0 if worker_status["valid"] else 4
+    except BaseException as exc:
+        traceback.print_exc()
+        dump_json(
+            status_path,
+            {
+                "valid": False,
+                "blocking_reason": f"{type(exc).__name__}: {exc}",
+            },
+        )
+        return 1
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--window-manifest", type=Path, required=True)
-    parser.add_argument("--profile-validity", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--window-manifest", type=Path)
+    parser.add_argument("--profile-validity", type=Path)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--worker-config", type=Path)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.worker_config is not None:
+        raise SystemExit(run_worker(args.worker_config))
+    required = {
+        "--config": args.config,
+        "--window-manifest": args.window_manifest,
+        "--profile-validity": args.profile_validity,
+        "--output-dir": args.output_dir,
+    }
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        raise SystemExit(f"Missing required arguments: {', '.join(missing)}")
+    if args.execute:
+        status = execute_experiment(
+            args.config,
+            args.window_manifest,
+            args.profile_validity,
+            args.output_dir,
+        )
+        print(json.dumps(status, indent=2, sort_keys=True))
+        if not status["valid"]:
+            raise SystemExit(2)
+        return
     spec = write_experiment_spec(
         args.config,
         args.window_manifest,

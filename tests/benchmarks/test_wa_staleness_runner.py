@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from benchmarks.wa_staleness.run_minimal_experiment import (
+    compare_request_sequences,
+    execute_experiment,
+    log_indicates_oom,
+)
+
+
+def _config() -> dict:
+    return {
+        "schema_version": 1,
+        "experiment": {"name": "runner-test"},
+        "block_sizes": {
+            "trace_block_size": 128,
+            "profiler_block_size": 128,
+            "runtime_block_size": 128,
+        },
+        "windows": {
+            "profile_requests": 1000,
+            "evaluation_requests": 1000,
+            "allow_midpoint_fallback": False,
+        },
+        "runtime": {
+            "model": "model",
+            "model_revision": "model-revision",
+            "tokenizer": "tokenizer",
+            "tokenizer_revision": "tokenizer-revision",
+            "seed": 42,
+            "max_model_len": 4096,
+            "max_num_seqs": 16,
+            "max_num_batched_tokens": 4096,
+            "gpu_memory_utilization": 0.85,
+            "num_gpu_blocks_override": 512,
+            "warmup_requests": 0,
+            "enable_prefix_caching": True,
+            "tensor_parallel_size": 1,
+            "prefill_mode": False,
+            "trust_remote_code": False,
+            "gpu": {"count": 1, "device": "test-gpu"},
+        },
+        "diagnostics": {"enabled": True},
+    }
+
+
+def _manifest() -> dict:
+    return {
+        "trace": {"trace_block_size": 128, "format": "hash"},
+        "selection": {
+            "boundary_mode": "fixed_one_hour_boundary",
+            "allow_midpoint_fallback": False,
+        },
+        "cross_boundary": {"representativeness_limited": False},
+        "windows": {
+            "profile_A": {
+                "request_count": 1000,
+                "request_manifest_sha256": "profile-a-hash",
+            },
+            "evaluation_B": {
+                "request_count": 1000,
+                "request_manifest_sha256": "evaluation-b-hash",
+                "requests_file": "evaluation_B_requests.jsonl",
+                "requests_file_sha256": "evaluation-b-file-hash",
+                "requests": [],
+            },
+            "profile_B": {
+                "request_count": 1000,
+                "request_manifest_sha256": "evaluation-b-hash",
+            },
+        },
+    }
+
+
+def _validity() -> dict:
+    return {
+        "all_profiles_valid": True,
+        "profiles": {
+            "A": {
+                "profile_block_size": 128,
+                "profile_valid": True,
+                "profile_request_manifest_sha256": "profile-a-hash",
+                "profile_output_file": "profile_A.json",
+                "blocking_reasons": [],
+            },
+            "B": {
+                "profile_block_size": 128,
+                "profile_valid": True,
+                "profile_request_manifest_sha256": "evaluation-b-hash",
+                "profile_output_file": "profile_B.json",
+                "blocking_reasons": [],
+            },
+        },
+    }
+
+
+def _write(path: Path, value: dict) -> None:
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+class MinimalExperimentRunnerTests(unittest.TestCase):
+    def test_request_identity_checks_all_required_fields(self):
+        expected = [
+            {
+                "request_id": "r1",
+                "input_length": 128,
+                "output_length": 8,
+                "timestamp": 3601.0,
+            }
+        ]
+        self.assertTrue(compare_request_sequences(expected, expected)["valid"])
+        for field in (
+            "request_id",
+            "input_length",
+            "output_length",
+            "timestamp",
+        ):
+            actual = [dict(expected[0])]
+            actual[0][field] = "different"
+            result = compare_request_sequences(expected, actual)
+            self.assertFalse(result["valid"])
+            self.assertFalse(result["checks"][field])
+
+    def test_oom_log_detection(self):
+        self.assertTrue(log_indicates_oom("torch.OutOfMemoryError: CUDA failed"))
+        self.assertTrue(log_indicates_oom("CUDA out of memory"))
+        self.assertFalse(log_indicates_oom("ordinary runtime error"))
+
+    def test_oom_preserves_log_and_stops_remaining_methods(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "config.yaml"
+            manifest_path = root / "manifest.json"
+            validity_path = root / "validity.json"
+            output_dir = root / "results"
+            _write(config_path, _config())
+            _write(manifest_path, _manifest())
+            _write(validity_path, _validity())
+            calls: list[list[str]] = []
+
+            def fake_runner(command, **kwargs):
+                calls.append(command)
+                kwargs["stdout"].write(
+                    "Traceback (most recent call last):\n"
+                    "torch.OutOfMemoryError: CUDA out of memory\n"
+                )
+                kwargs["stdout"].flush()
+                return SimpleNamespace(returncode=1)
+
+            status = execute_experiment(
+                config_path,
+                manifest_path,
+                validity_path,
+                output_dir,
+                process_runner=fake_runner,
+            )
+            self.assertFalse(status["valid"])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(list(status["methods"]), ["LRU"])
+            self.assertTrue(status["methods"]["LRU"]["oom"])
+            log_path = Path(status["methods"]["LRU"]["log"])
+            self.assertIn("OutOfMemoryError", log_path.read_text(encoding="utf-8"))
+
+            stale = json.loads(
+                (output_dir / "raw/wa_stale/method_config.json").read_text()
+            )
+            fresh = json.loads(
+                (output_dir / "raw/wa_fresh/method_config.json").read_text()
+            )
+            self.assertEqual(
+                stale["execution_config"]["request_stream"],
+                fresh["execution_config"]["request_stream"],
+            )
+            self.assertNotEqual(
+                stale["execution_config"]["wa_offline_param_path"],
+                fresh["execution_config"]["wa_offline_param_path"],
+            )
+            self.assertTrue(fresh["diagnostic_oracle"])
+
+
+if __name__ == "__main__":
+    unittest.main()
