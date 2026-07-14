@@ -21,6 +21,9 @@ from benchmarks.wa_staleness.common import (  # noqa: E402
     REQUIRED_BLOCK_SIZE,
     canonical_sha256,
     dump_json,
+    dump_jsonl,
+    file_sha256,
+    load_json_or_jsonl,
 )
 
 METHOD_ORDER = ("LRU", "WA-Stale", "WA-Fresh")
@@ -489,6 +492,307 @@ def log_indicates_oom(log_text: str) -> bool:
     )
 
 
+def validate_cache_pressure_config(config: dict[str, Any]) -> dict[str, Any]:
+    pressure = _required(config, "cache_pressure", "configuration")
+    candidates = _required(
+        pressure, "ordered_num_gpu_blocks_override", "cache_pressure"
+    )
+    if (
+        not isinstance(candidates, list)
+        or not candidates
+        or any(
+            not isinstance(candidate, int)
+            or isinstance(candidate, bool)
+            or candidate <= 0
+            for candidate in candidates
+        )
+    ):
+        raise ValueError(
+            "cache_pressure.ordered_num_gpu_blocks_override must be a "
+            "non-empty list of positive integers"
+        )
+    if len(set(candidates)) != len(candidates):
+        raise ValueError("cache pressure candidates must not contain duplicates")
+    if pressure.get("smoke_requests") != 100:
+        raise ValueError("cache_pressure.smoke_requests must be exactly 100")
+    thresholds = {
+        "minimum": pressure.get("minimum_token_hit_rate"),
+        "maximum": pressure.get("maximum_token_hit_rate"),
+        "preferred_minimum": pressure.get("preferred_token_hit_rate_minimum"),
+        "preferred_maximum": pressure.get("preferred_token_hit_rate_maximum"),
+    }
+    if thresholds != {
+        "minimum": 0.0,
+        "maximum": 0.8,
+        "preferred_minimum": 0.1,
+        "preferred_maximum": 0.4,
+    }:
+        raise ValueError(
+            "cache pressure hit-rate thresholds must explicitly be "
+            "0.0, 0.8, 0.1, and 0.4"
+        )
+    return pressure
+
+
+def choose_cache_pressure_trial(
+    trials: list[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    eligible = [trial for trial in trials if trial["eligible"]]
+    preferred = [trial for trial in eligible if trial["preferred_hit_rate"]]
+    if preferred:
+        return preferred[0]
+    return eligible[0] if eligible else None
+
+
+def _make_smoke_manifest(
+    manifest: dict[str, Any], output_dir: Path, request_count: int
+) -> tuple[dict[str, Any], Path]:
+    evaluation = manifest["windows"]["evaluation_B"]
+    expected = evaluation["requests"][:request_count]
+    if len(expected) != request_count:
+        raise ValueError(
+            f"Evaluation B has only {len(expected)} requests; need {request_count}"
+        )
+    raw_requests = load_json_or_jsonl(Path(evaluation["requests_file"]))
+    selected_raw = raw_requests[:request_count]
+    if len(selected_raw) != request_count:
+        raise ValueError("Evaluation B request file is shorter than its manifest")
+    smoke_dir = output_dir / "cache_pressure"
+    smoke_dir.mkdir(parents=True, exist_ok=True)
+    requests_path = smoke_dir / "evaluation_B_first_100.jsonl"
+    dump_jsonl(requests_path, selected_raw)
+    smoke_manifest = copy.deepcopy(manifest)
+    smoke_evaluation = smoke_manifest["windows"]["evaluation_B"]
+    smoke_evaluation.update(
+        {
+            "request_count": request_count,
+            "request_manifest_sha256": canonical_sha256(expected),
+            "requests_file": str(requests_path.resolve()),
+            "requests_file_sha256": file_sha256(requests_path),
+            "requests": expected,
+        }
+    )
+    smoke_manifest["windows"]["profile_B"] = {
+        "same_requests_as": "evaluation_B",
+        "request_count": request_count,
+        "request_manifest_sha256": canonical_sha256(expected),
+    }
+    manifest_path = smoke_dir / "smoke_window_manifest.json"
+    dump_json(manifest_path, smoke_manifest)
+    return smoke_manifest, manifest_path
+
+
+def _count_evictions(path: Path) -> int:
+    if not path.exists():
+        return 0
+    count = 0
+    for line_number, line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), 1
+    ):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid diagnostic JSONL at line {line_number}") from exc
+        if event.get("event_type") == "eviction":
+            count += 1
+    return count
+
+
+def _read_token_hit_rate(path: Path) -> Optional[float]:
+    if not path.exists():
+        return None
+    metrics = json.loads(path.read_text(encoding="utf-8"))
+    value = metrics.get("all", {}).get("extras", {}).get("hit_rate")
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def run_cache_pressure_selection(
+    config_path: Path,
+    window_manifest_path: Path,
+    profile_validity_path: Path,
+    output_dir: Path,
+    *,
+    process_runner: Any = None,
+) -> dict[str, Any]:
+    config = load_json_compatible_yaml(config_path)
+    pressure = validate_cache_pressure_config(config)
+    manifest = json.loads(window_manifest_path.read_text(encoding="utf-8"))
+    validity = json.loads(profile_validity_path.read_text(encoding="utf-8"))
+    config["trace_format"] = manifest["trace"]["format"]
+    spec = build_experiment_spec(config, manifest, validity)
+    if not spec["profile_gate"]["profile_valid"]:
+        raise ValueError("Profile validity gate failed before cache-pressure smoke test")
+    smoke_manifest, smoke_manifest_path = _make_smoke_manifest(
+        manifest, output_dir, pressure["smoke_requests"]
+    )
+    runner = subprocess.run if process_runner is None else process_runner
+    repository_root = Path(__file__).resolve().parents[2]
+    trials: list[dict[str, Any]] = []
+    trials_path = output_dir / "cache_pressure_trials.json"
+    fallback_found = False
+
+    for ordinal, candidate in enumerate(
+        pressure["ordered_num_gpu_blocks_override"]
+    ):
+        trial_dir = output_dir / "cache_pressure" / f"candidate_{candidate}"
+        trial_dir.mkdir(parents=True, exist_ok=True)
+        execution = copy.deepcopy(spec["methods"]["LRU"]["execution_config"])
+        execution["num_gpu_blocks_override"] = candidate
+        smoke_evaluation = smoke_manifest["windows"]["evaluation_B"]
+        execution["request_stream"] = {
+            "requests_file": smoke_evaluation["requests_file"],
+            "requests_file_sha256": smoke_evaluation["requests_file_sha256"],
+            "request_manifest_sha256": smoke_evaluation[
+                "request_manifest_sha256"
+            ],
+            "request_count": pressure["smoke_requests"],
+        }
+        method_config = {
+            "schema_version": 1,
+            "method": "LRU",
+            "diagnostic_oracle": False,
+            "experiment_id": f"{spec['experiment']['name']}:cache-pressure:{candidate}",
+            "execution_config": execution,
+            "trace_format": manifest["trace"]["format"],
+            "window_manifest_path": str(smoke_manifest_path.resolve()),
+            "diagnostics": {
+                "enabled": True,
+                "path": str((trial_dir / "evictions.jsonl").resolve()),
+            },
+            "artifacts": {
+                "metrics": str((trial_dir / "metrics.json").resolve()),
+                "request_audit": str(
+                    (trial_dir / "request_consistency.json").resolve()
+                ),
+                "worker_status": str((trial_dir / "worker_status.json").resolve()),
+                "log": str((trial_dir / "stdout_stderr.log").resolve()),
+            },
+        }
+        method_path = trial_dir / "method_config.json"
+        dump_json(method_path, method_config)
+        command = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--worker-config",
+            str(method_path.resolve()),
+        ]
+        log_path = Path(method_config["artifacts"]["log"])
+        with log_path.open("w", encoding="utf-8") as log_file:
+            completed = runner(
+                command,
+                cwd=repository_root,
+                env=_worker_environment(method_config),
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        oom = log_indicates_oom(log_text)
+        worker_status_path = Path(method_config["artifacts"]["worker_status"])
+        worker_valid = False
+        if worker_status_path.exists():
+            worker_valid = bool(
+                json.loads(worker_status_path.read_text(encoding="utf-8")).get(
+                    "valid"
+                )
+            )
+        try:
+            total_evictions = _count_evictions(
+                Path(method_config["diagnostics"]["path"])
+            )
+            token_hit_rate = _read_token_hit_rate(
+                Path(method_config["artifacts"]["metrics"])
+            )
+            artifact_error = None
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            total_evictions = 0
+            token_hit_rate = None
+            artifact_error = f"{type(exc).__name__}: {exc}"
+        eligible = bool(
+            completed.returncode == 0
+            and worker_valid
+            and not oom
+            and total_evictions > 0
+            and token_hit_rate is not None
+            and pressure["minimum_token_hit_rate"] < token_hit_rate
+            < pressure["maximum_token_hit_rate"]
+        )
+        preferred = bool(
+            eligible
+            and pressure["preferred_token_hit_rate_minimum"] <= token_hit_rate
+            <= pressure["preferred_token_hit_rate_maximum"]
+        )
+        trial = {
+            "ordinal": ordinal,
+            "num_gpu_blocks_override": candidate,
+            "returncode": completed.returncode,
+            "oom": oom,
+            "worker_valid": worker_valid,
+            "total_evictions": total_evictions,
+            "lru_token_hit_rate": token_hit_rate,
+            "eligible": eligible,
+            "preferred_hit_rate": preferred,
+            "artifact_error": artifact_error,
+            "method_config": str(method_path.resolve()),
+            "log": str(log_path.resolve()),
+        }
+        trials.append(trial)
+        fallback_found = fallback_found or eligible
+        selected = choose_cache_pressure_trial(trials)
+        result = {
+            "schema_version": 1,
+            "selection_source": "LRU first-100 Evaluation B requests only",
+            "wa_results_consulted": False,
+            "ordered_candidates": pressure["ordered_num_gpu_blocks_override"],
+            "smoke_request_count": pressure["smoke_requests"],
+            "smoke_request_manifest_sha256": smoke_evaluation[
+                "request_manifest_sha256"
+            ],
+            "trials": trials,
+            "selected_num_gpu_blocks_override": (
+                selected["num_gpu_blocks_override"] if selected else None
+            ),
+            "selection_valid": selected is not None,
+            "selection_preferred": bool(selected and selected["preferred_hit_rate"]),
+        }
+        dump_json(trials_path, result)
+        if preferred:
+            break
+
+    selected = choose_cache_pressure_trial(trials)
+    result["selected_num_gpu_blocks_override"] = (
+        selected["num_gpu_blocks_override"] if selected else None
+    )
+    result["selection_valid"] = selected is not None
+    result["selection_preferred"] = bool(
+        selected and selected["preferred_hit_rate"]
+    )
+    result["all_candidates_exhausted"] = not result["selection_preferred"]
+    result["eligible_fallback_observed"] = fallback_found
+    dump_json(trials_path, result)
+    return result
+
+
+def _resolve_cache_pressure_selection(
+    config: dict[str, Any], output_dir: Path
+) -> dict[str, Any]:
+    if config["runtime"].get("num_gpu_blocks_override") is not None:
+        return config
+    trials_path = output_dir / "cache_pressure_trials.json"
+    if not trials_path.exists():
+        return config
+    trials = json.loads(trials_path.read_text(encoding="utf-8"))
+    selected = trials.get("selected_num_gpu_blocks_override")
+    if trials.get("selection_valid") and isinstance(selected, int):
+        config = copy.deepcopy(config)
+        config["runtime"]["num_gpu_blocks_override"] = selected
+        config["runtime"]["num_gpu_blocks_source"] = str(trials_path.resolve())
+    return config
+
+
 def execute_experiment(
     config_path: Path,
     window_manifest_path: Path,
@@ -500,11 +804,13 @@ def execute_experiment(
     config = load_json_compatible_yaml(config_path)
     manifest = json.loads(window_manifest_path.read_text(encoding="utf-8"))
     config["trace_format"] = manifest["trace"]["format"]
+    config = _resolve_cache_pressure_selection(config, output_dir)
     validity = json.loads(profile_validity_path.read_text(encoding="utf-8"))
     spec = build_experiment_spec(config, manifest, validity)
     output_dir.mkdir(parents=True, exist_ok=True)
     dump_json(output_dir / "experiment_spec.json", spec)
     dump_json(output_dir / "spec_consistency_checks.json", spec["consistency_checks"])
+    dump_json(output_dir / "resolved_config.json", config)
     method_paths = prepare_method_configs(
         spec, config, window_manifest_path, output_dir
     )
@@ -755,6 +1061,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--profile-validity", type=Path)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--select-cache-pressure", action="store_true")
     parser.add_argument("--worker-config", type=Path)
     return parser.parse_args()
 
@@ -772,6 +1079,19 @@ def main() -> None:
     missing = [name for name, value in required.items() if value is None]
     if missing:
         raise SystemExit(f"Missing required arguments: {', '.join(missing)}")
+    if args.execute and args.select_cache_pressure:
+        raise SystemExit("--execute and --select-cache-pressure are mutually exclusive")
+    if args.select_cache_pressure:
+        result = run_cache_pressure_selection(
+            args.config,
+            args.window_manifest,
+            args.profile_validity,
+            args.output_dir,
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        if not result["selection_valid"]:
+            raise SystemExit(2)
+        return
     if args.execute:
         status = execute_experiment(
             args.config,

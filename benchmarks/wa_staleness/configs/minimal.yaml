@@ -40,5 +40,13 @@
   },
   "diagnostics": {
     "enabled": true
+  },
+  "cache_pressure": {
+    "smoke_requests": 100,
+    "ordered_num_gpu_blocks_override": [512, 1024, 2048, 3072, 4096, 5120],
+    "minimum_token_hit_rate": 0.0,
+    "maximum_token_hit_rate": 0.8,
+    "preferred_token_hit_rate_minimum": 0.1,
+    "preferred_token_hit_rate_maximum": 0.4
   }
 }

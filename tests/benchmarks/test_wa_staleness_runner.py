@@ -9,9 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from benchmarks.wa_staleness.run_minimal_experiment import (
+    choose_cache_pressure_trial,
     compare_request_sequences,
     execute_experiment,
     log_indicates_oom,
+    run_cache_pressure_selection,
 )
 
 
@@ -48,6 +50,14 @@ def _config() -> dict:
             "gpu": {"count": 1, "device": "test-gpu"},
         },
         "diagnostics": {"enabled": True},
+        "cache_pressure": {
+            "smoke_requests": 100,
+            "ordered_num_gpu_blocks_override": [100, 200, 300],
+            "minimum_token_hit_rate": 0.0,
+            "maximum_token_hit_rate": 0.8,
+            "preferred_token_hit_rate_minimum": 0.1,
+            "preferred_token_hit_rate_maximum": 0.4,
+        },
     }
 
 
@@ -183,6 +193,106 @@ class MinimalExperimentRunnerTests(unittest.TestCase):
                 fresh["execution_config"]["wa_offline_param_path"],
             )
             self.assertTrue(fresh["diagnostic_oracle"])
+
+    def test_cache_pressure_uses_first_preferred_lru_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "config.yaml"
+            manifest_path = root / "manifest.json"
+            validity_path = root / "validity.json"
+            evaluation_path = root / "evaluation.jsonl"
+            output_dir = root / "results"
+            config = _config()
+            manifest = _manifest()
+            expected = []
+            raw = []
+            for index in range(100):
+                expected.append(
+                    {
+                        "request_id": str(index),
+                        "input_length": 128,
+                        "output_length": 8,
+                        "timestamp": 3601.0 + index,
+                    }
+                )
+                raw.append(
+                    {
+                        "hash_ids": [index],
+                        "timestamp": 3601.0 + index,
+                        "input_length": 128,
+                        "output_length": 8,
+                        "type": "chat",
+                        "chat_id": str(index),
+                        "turn": 1,
+                        "parent_chat_id": -1,
+                    }
+                )
+            evaluation_path.write_text(
+                "".join(json.dumps(item) + "\n" for item in raw),
+                encoding="utf-8",
+            )
+            manifest["windows"]["evaluation_B"]["requests"] = expected
+            manifest["windows"]["evaluation_B"]["requests_file"] = str(
+                evaluation_path
+            )
+            _write(config_path, config)
+            _write(manifest_path, manifest)
+            _write(validity_path, _validity())
+            attempts: list[int] = []
+
+            def fake_runner(command, **kwargs):
+                method_path = Path(command[-1])
+                method = json.loads(method_path.read_text(encoding="utf-8"))
+                candidate = method["execution_config"][
+                    "num_gpu_blocks_override"
+                ]
+                attempts.append(candidate)
+                outcomes = {
+                    100: (1, 0.05),
+                    200: (0, 0.20),
+                    300: (2, 0.20),
+                }
+                evictions, hit_rate = outcomes[candidate]
+                Path(method["artifacts"]["worker_status"]).write_text(
+                    json.dumps({"valid": True}), encoding="utf-8"
+                )
+                Path(method["artifacts"]["metrics"]).write_text(
+                    json.dumps({"all": {"extras": {"hit_rate": hit_rate}}}),
+                    encoding="utf-8",
+                )
+                Path(method["diagnostics"]["path"]).write_text(
+                    "".join(
+                        json.dumps({"event_type": "eviction"}) + "\n"
+                        for _ in range(evictions)
+                    ),
+                    encoding="utf-8",
+                )
+                kwargs["stdout"].write("smoke completed\n")
+                kwargs["stdout"].flush()
+                return SimpleNamespace(returncode=0)
+
+            result = run_cache_pressure_selection(
+                config_path,
+                manifest_path,
+                validity_path,
+                output_dir,
+                process_runner=fake_runner,
+            )
+            self.assertEqual(attempts, [100, 200, 300])
+            self.assertEqual(result["selected_num_gpu_blocks_override"], 300)
+            self.assertTrue(result["selection_preferred"])
+            self.assertFalse(result["wa_results_consulted"])
+            saved = json.loads(
+                (output_dir / "cache_pressure_trials.json").read_text()
+            )
+            self.assertEqual(len(saved["trials"]), 3)
+
+    def test_cache_pressure_falls_back_to_first_eligible_trial(self):
+        trials = [
+            {"eligible": True, "preferred_hit_rate": False, "ordinal": 0},
+            {"eligible": True, "preferred_hit_rate": False, "ordinal": 1},
+        ]
+        self.assertIs(choose_cache_pressure_trial(trials), trials[0])
 
 
 if __name__ == "__main__":
