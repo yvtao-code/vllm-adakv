@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "experiment": {
+    "name": "minimal_stale_vs_fresh",
+    "baseline_commit": "2409b95415e94d43c1d7eee6e2a8e395055f63b1",
+    "methods": ["LRU", "WA-Stale", "WA-Fresh"],
+    "wa_fresh_role": "diagnostic oracle; not deployable"
+  },
+  "block_sizes": {
+    "trace_block_size": 128,
+    "profiler_block_size": 128,
+    "runtime_block_size": 128
+  },
+  "windows": {
+    "profile_requests": 1000,
+    "evaluation_requests": 1000,
+    "allow_midpoint_fallback": false
+  },
+  "runtime": {
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "model_revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+    "tokenizer": "Qwen/Qwen2.5-7B-Instruct",
+    "tokenizer_revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+    "seed": 42,
+    "max_model_len": 4096,
+    "max_num_seqs": 16,
+    "max_num_batched_tokens": 4096,
+    "gpu_memory_utilization": 0.85,
+    "num_gpu_blocks_override": null,
+    "warmup_requests": 0,
+    "smoke_test_requests": 100,
+    "gpu": {
+      "count": 1,
+      "device": "RTX 4090 24GB"
+    }
+  }
+}
