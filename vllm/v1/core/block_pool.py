@@ -12,6 +12,7 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
 )
 from vllm.logger import init_logger
+from vllm.v1.core.kv_cache_diagnostics import KVCacheDiagnostics
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -162,6 +163,10 @@ class BlockPool:
         else:
             self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 
+        self.kv_cache_diagnostics = KVCacheDiagnostics.from_env(
+            default_policy="WA" if wa_offline_param_path else "LRU"
+        )
+
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
 
@@ -196,6 +201,10 @@ class BlockPool:
             block = self.cached_block_hash_to_block.get_one_block(
                 block_hash_with_group_id
             )
+            if self.kv_cache_diagnostics.enabled:
+                self.kv_cache_diagnostics.record_hash_lookup(
+                    block_hash_with_group_id
+                )
             if not block:
                 return None
             cached_blocks.append(block)
@@ -324,6 +333,14 @@ class BlockPool:
             # block not found in cached_block_hash_to_block,
             # eviction is not needed
             return False
+
+        if self.kv_cache_diagnostics.enabled:
+            self.kv_cache_diagnostics.record_eviction(
+                block_id=block.block_id,
+                block_hash=block_hash,
+                workload=block.type_info,
+                last_accessed=block.last_accessed,
+            )
 
         block.reset_hash()
 
