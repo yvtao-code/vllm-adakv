@@ -10,6 +10,7 @@ import os
 import random
 import subprocess
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -1017,9 +1018,13 @@ def run_worker(method_config_path: Path) -> int:
             )
             return 3
 
+        evaluation_start_timestamp = time.time()
+        run_start = time.perf_counter()
         outputs, prompt_durations, decode_durations, requests_each_step = (
             benchmark_wa.run_vllm(requests=requests, args=args)
         )
+        run_wall_time_seconds = time.perf_counter() - run_start
+        evaluation_end_timestamp = time.time()
         benchmark_wa.print_metrics(
             args=args,
             requests=requests,
@@ -1037,6 +1042,9 @@ def run_worker(method_config_path: Path) -> int:
             "completed_request_count": completed_requests,
             "failed_request_count": len(requests) - completed_requests,
             "metrics": args.filename,
+            "run_wall_time_seconds": run_wall_time_seconds,
+            "evaluation_start_timestamp": evaluation_start_timestamp,
+            "evaluation_end_timestamp": evaluation_end_timestamp,
         }
         if not worker_status["valid"]:
             worker_status["blocking_reason"] = "Not all requests produced output"
