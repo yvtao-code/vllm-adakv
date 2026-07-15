@@ -87,6 +87,40 @@ def _write_window(path: Path, name: str, records: list[TraceRecord]) -> None:
     dump_jsonl(path, values())
 
 
+def _profile_reconstruction_records(
+    all_records: list[TraceRecord], targets: list[TraceRecord]
+) -> tuple[list[TraceRecord], list[TraceRecord]]:
+    """Return context-only ancestors and a source-ordered reconstruction stream."""
+    by_id = {record.chat_id: record for record in all_records}
+    target_ids = {record.chat_id for record in targets}
+    context_ids: set[str] = set()
+
+    for target in targets:
+        parent_id = str(target.parent_chat_id)
+        seen: set[str] = set()
+        while parent_id in by_id:
+            if parent_id in seen:
+                raise ValueError(f"Cycle detected in Profile-A ancestry at {parent_id}")
+            seen.add(parent_id)
+            ancestor = by_id[parent_id]
+            if ancestor.chat_id not in target_ids:
+                context_ids.add(ancestor.chat_id)
+            parent_id = str(ancestor.parent_chat_id)
+
+    reconstruction_ids = target_ids | context_ids
+    reconstruction = [
+        record for record in all_records if record.chat_id in reconstruction_ids
+    ]
+    context = [
+        record for record in reconstruction if record.chat_id in context_ids
+    ]
+    if [record.chat_id for record in reconstruction if record.chat_id in target_ids] != [
+        record.chat_id for record in targets
+    ]:
+        raise ValueError("Profile-A target order changed while building context closure")
+    return context, reconstruction
+
+
 def build_window_manifests(
     trace_path: Path, output_dir: Path, config: WindowConfig
 ) -> dict[str, Any]:
@@ -141,6 +175,9 @@ def build_window_manifests(
             f"required {config.profile_requests}"
         )
     profile_a = profile_candidates[-config.profile_requests :]
+    profile_a_context, profile_a_reconstruction = _profile_reconstruction_records(
+        valid_records, profile_a
+    )
 
     accepted_b: list[TraceRecord] = []
     accepted_ids: set[str] = set()
@@ -167,13 +204,27 @@ def build_window_manifests(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     profile_path = output_dir / "profile_A_requests.jsonl"
+    profile_reconstruction_path = output_dir / "profile_A_reconstruction.jsonl"
     evaluation_path = output_dir / "evaluation_B_requests.jsonl"
     _write_window(profile_path, "profile_A", profile_a)
+    _write_window(
+        profile_reconstruction_path,
+        "profile_A_reconstruction",
+        profile_a_reconstruction,
+    )
     _write_window(evaluation_path, "evaluation_B", evaluation_b)
 
     profile_entries = [request_manifest_entry(record) for record in profile_a]
+    profile_context_entries = [
+        request_manifest_entry(record) for record in profile_a_context
+    ]
+    profile_reconstruction_entries = [
+        request_manifest_entry(record) for record in profile_a_reconstruction
+    ]
     evaluation_entries = [request_manifest_entry(record) for record in evaluation_b]
     profile_hash = canonical_sha256(profile_entries)
+    profile_context_hash = canonical_sha256(profile_context_entries)
+    profile_reconstruction_hash = canonical_sha256(profile_reconstruction_entries)
     evaluation_hash = canonical_sha256(evaluation_entries)
     profile_stats = _window_statistics(profile_a, config.source_trace_block_size)
     evaluation_stats = _window_statistics(
@@ -229,9 +280,27 @@ def build_window_manifests(
         "windows": {
             "profile_A": {
                 "request_count": len(profile_a),
+                "target_request_count": len(profile_a),
+                "context_request_count": len(profile_a_context),
+                "reconstruction_request_count": len(profile_a_reconstruction),
                 "request_manifest_sha256": profile_hash,
+                "target_request_manifest_sha256": profile_hash,
+                "context_request_manifest_sha256": profile_context_hash,
+                "reconstruction_request_manifest_sha256": (
+                    profile_reconstruction_hash
+                ),
                 "requests_file": str(profile_path.resolve()),
                 "requests_file_sha256": file_sha256(profile_path),
+                "reconstruction_requests_file": str(
+                    profile_reconstruction_path.resolve()
+                ),
+                "reconstruction_requests_file_sha256": file_sha256(
+                    profile_reconstruction_path
+                ),
+                "target_request_ids": [record.chat_id for record in profile_a],
+                "context_request_ids": [
+                    record.chat_id for record in profile_a_context
+                ],
                 "requests": profile_entries,
             },
             "evaluation_B": {
