@@ -22,7 +22,10 @@ class ProfileCharacterizationTests(unittest.TestCase):
         result = characterize_profile_events(
             _manifest([0.0, 1.0]),
             processed_events=4,
+            source_trace_block_size=16,
+            request_reconstruction_block_size=16,
             profiler_block_size=128,
+            runtime_block_size=128,
             get_hashs_default_block_size=128,
         )
         self.assertEqual(result["profile_input_requests"], 2)
@@ -32,6 +35,13 @@ class ProfileCharacterizationTests(unittest.TestCase):
         self.assertEqual(result["profile_processed_events"], 4)
         self.assertEqual(result["profile_dropped_or_overwritten_events"], 0)
         self.assertEqual(result["profile_block_size"], 128)
+        self.assertEqual(result["profile_source_trace_block_size"], 16)
+        self.assertEqual(result["profile_request_reconstruction_block_size"], 16)
+        self.assertEqual(result["profile_runtime_block_size"], 128)
+        semantics = result["profile_block_size_semantics"]
+        self.assertEqual(semantics["trace_hash_granularity_tokens"], 16)
+        self.assertEqual(semantics["profile_kv_block_tokens"], 128)
+        self.assertFalse(semantics["trace_hash_ids_reinterpreted"])
         self.assertTrue(result["profile_valid"])
         self.assertFalse(
             result["profile_ttft_semantics"]["semantics_consistent"]
@@ -43,7 +53,10 @@ class ProfileCharacterizationTests(unittest.TestCase):
         result = characterize_profile_events(
             _manifest([0.0, 2000.0]),
             processed_events=3,
+            source_trace_block_size=16,
+            request_reconstruction_block_size=16,
             profiler_block_size=128,
+            runtime_block_size=128,
             get_hashs_default_block_size=128,
         )
         self.assertEqual(result["profile_timestamp_collision_count"], 1)
@@ -54,7 +67,10 @@ class ProfileCharacterizationTests(unittest.TestCase):
         result = characterize_profile_events(
             _manifest([0.0, 1.0]),
             processed_events=2,
+            source_trace_block_size=16,
+            request_reconstruction_block_size=16,
             profiler_block_size=128,
+            runtime_block_size=128,
             get_hashs_default_block_size=128,
         )
         self.assertFalse(result["profile_valid"])
@@ -68,7 +84,10 @@ class ProfileCharacterizationTests(unittest.TestCase):
             characterize_profile_events(
                 _manifest([0.0]),
                 processed_events=2,
+                source_trace_block_size=16,
+                request_reconstruction_block_size=16,
                 profiler_block_size=16,
+                runtime_block_size=128,
                 get_hashs_default_block_size=128,
             )
 

@@ -16,7 +16,8 @@ def _config() -> dict:
         "schema_version": 1,
         "experiment": {"name": "test"},
         "block_sizes": {
-            "trace_block_size": 128,
+            "source_trace_block_size": 16,
+            "request_reconstruction_block_size": 16,
             "profiler_block_size": 128,
             "runtime_block_size": 128,
         },
@@ -48,7 +49,10 @@ def _config() -> dict:
 
 def _manifest() -> dict:
     return {
-        "trace": {"trace_block_size": 128},
+        "trace": {
+            "source_trace_block_size": 16,
+            "request_reconstruction_block_size": 16,
+        },
         "selection": {
             "boundary_mode": "fixed_one_hour_boundary",
             "allow_midpoint_fallback": False,
@@ -79,6 +83,9 @@ def _profile(
     return {
         "profile_name": name,
         "profile_block_size": 128,
+        "profile_source_trace_block_size": 16,
+        "profile_request_reconstruction_block_size": 16,
+        "profile_runtime_block_size": 128,
         "profile_valid": valid,
         "profile_request_manifest_sha256": request_hash,
         "profile_output_file": f"profile_{name}.json",
@@ -97,13 +104,17 @@ def _validity(*, valid: bool = True) -> dict:
 
 
 class ExperimentSpecTests(unittest.TestCase):
-    def test_all_block_sizes_are_mandatory_and_equal_128(self):
+    def test_block_size_semantic_pairs_are_mandatory(self):
         config = _config()
         config["block_sizes"]["runtime_block_size"] = 16
-        with self.assertRaisesRegex(ValueError, "must all be explicitly 128"):
+        with self.assertRaisesRegex(ValueError, "both be explicitly 128"):
             validate_experiment_config(config)
         del config["block_sizes"]["runtime_block_size"]
         with self.assertRaisesRegex(ValueError, "runtime_block_size"):
+            validate_experiment_config(config)
+        config = _config()
+        config["block_sizes"]["request_reconstruction_block_size"] = 128
+        with self.assertRaisesRegex(ValueError, "both be explicitly 16"):
             validate_experiment_config(config)
 
     def test_stale_fresh_only_differ_by_profile_and_share_requests(self):
@@ -124,6 +135,9 @@ class ExperimentSpecTests(unittest.TestCase):
         )
         self.assertFalse(spec["gpu_execution_implemented"])
         self.assertFalse(spec["gpu_execution_performed"])
+        execution = methods["LRU"]["execution_config"]
+        self.assertEqual(execution["request_reconstruction_block_size"], 16)
+        self.assertEqual(execution["block_size"], 128)
 
     def test_invalid_profile_blocks_comparison_and_go_no_go(self):
         spec = build_experiment_spec(

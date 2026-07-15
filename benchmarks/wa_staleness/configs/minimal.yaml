@@ -7,7 +7,8 @@
     "wa_fresh_role": "diagnostic oracle; not deployable"
   },
   "block_sizes": {
-    "trace_block_size": 128,
+    "source_trace_block_size": 16,
+    "request_reconstruction_block_size": 16,
     "profiler_block_size": 128,
     "runtime_block_size": 128
   },

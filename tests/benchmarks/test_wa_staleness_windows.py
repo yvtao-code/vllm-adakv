@@ -56,7 +56,8 @@ class WindowManifestTests(unittest.TestCase):
                 trace,
                 tmp_path / "out",
                 WindowConfig(
-                    trace_block_size=128,
+                    source_trace_block_size=16,
+                    request_reconstruction_block_size=16,
                     profile_requests=2,
                     evaluation_requests=2,
                 ),
@@ -96,7 +97,8 @@ class WindowManifestTests(unittest.TestCase):
                     trace,
                     tmp_path / "out",
                     WindowConfig(
-                        trace_block_size=128,
+                        source_trace_block_size=16,
+                        request_reconstruction_block_size=16,
                         profile_requests=1,
                         evaluation_requests=1,
                     ),
@@ -105,7 +107,8 @@ class WindowManifestTests(unittest.TestCase):
                 trace,
                 tmp_path / "fallback",
                 WindowConfig(
-                    trace_block_size=128,
+                    source_trace_block_size=16,
+                    request_reconstruction_block_size=16,
                     profile_requests=1,
                     evaluation_requests=1,
                     allow_midpoint_fallback=True,
@@ -116,17 +119,29 @@ class WindowManifestTests(unittest.TestCase):
                 "explicit_midpoint_fallback",
             )
 
-    def test_trace_block_size_must_be_explicitly_128(self):
+    def test_source_and_reconstruction_block_sizes_must_be_16_and_equal(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp_path = Path(directory)
             trace = tmp_path / "trace.jsonl"
             _write_trace(trace, [_request(0, 0), _request(1, 7200)])
-            with self.assertRaisesRegex(ValueError, "trace_block_size"):
+            with self.assertRaisesRegex(ValueError, "source_trace_block_size"):
                 build_window_manifests(
                     trace,
                     tmp_path / "out",
                     WindowConfig(
-                        trace_block_size=16,
+                        source_trace_block_size=128,
+                        request_reconstruction_block_size=128,
+                        profile_requests=1,
+                        evaluation_requests=1,
+                    ),
+                )
+            with self.assertRaisesRegex(ValueError, "must equal"):
+                build_window_manifests(
+                    trace,
+                    tmp_path / "mismatch",
+                    WindowConfig(
+                        source_trace_block_size=16,
+                        request_reconstruction_block_size=128,
                         profile_requests=1,
                         evaluation_requests=1,
                     ),
@@ -142,7 +157,8 @@ class WindowManifestTests(unittest.TestCase):
                     trace,
                     tmp_path / "out",
                     WindowConfig(
-                        trace_block_size=128,
+                        source_trace_block_size=16,
+                        request_reconstruction_block_size=16,
                         profile_requests=1,
                         evaluation_requests=1,
                     ),

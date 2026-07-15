@@ -12,7 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-REQUIRED_BLOCK_SIZE = 128
+REQUIRED_SOURCE_TRACE_BLOCK_SIZE = 16
+REQUIRED_KV_BLOCK_SIZE = 128
 ROOT_PARENT_IDS = {None, "", -1, 0, "-1", "0"}
 
 
@@ -36,10 +37,18 @@ class TraceRecord:
         return f"{self.workload}_{self.turn}"
 
 
-def assert_required_block_size(value: int, name: str) -> None:
-    if value != REQUIRED_BLOCK_SIZE:
+def assert_source_trace_block_size(value: int, name: str) -> None:
+    if value != REQUIRED_SOURCE_TRACE_BLOCK_SIZE:
         raise ValueError(
-            f"{name} must be explicitly set to {REQUIRED_BLOCK_SIZE}, got {value}"
+            f"{name} must be explicitly set to "
+            f"{REQUIRED_SOURCE_TRACE_BLOCK_SIZE}, got {value}"
+        )
+
+
+def assert_kv_block_size(value: int, name: str) -> None:
+    if value != REQUIRED_KV_BLOCK_SIZE:
+        raise ValueError(
+            f"{name} must be explicitly set to {REQUIRED_KV_BLOCK_SIZE}, got {value}"
         )
 
 
@@ -142,9 +151,11 @@ def _required(record: dict[str, Any], key: str, source_index: int) -> Any:
 
 
 def normalize_trace(
-    records: list[dict[str, Any]], trace_block_size: int
+    records: list[dict[str, Any]], source_trace_block_size: int
 ) -> tuple[list[TraceRecord], dict[str, int]]:
-    assert_required_block_size(trace_block_size, "trace_block_size")
+    assert_source_trace_block_size(
+        source_trace_block_size, "source_trace_block_size"
+    )
     trace_format = detect_trace_format(records)
     prefix_key = "no_sp_sw_token_ids" if trace_format == "raw" else "hash_ids"
     timestamp_key = "relative_ts" if trace_format == "raw" else "timestamp"
@@ -184,7 +195,10 @@ def normalize_trace(
             error = "non_positive_output_length"
         elif trace_format == "raw" and len(prefix_values) > 32768:
             error = "prompt_too_long"
-        elif trace_format == "hash" and len(prefix_values) * trace_block_size > 32768:
+        elif (
+            trace_format == "hash"
+            and len(prefix_values) * source_trace_block_size > 32768
+        ):
             error = "prompt_too_long"
         elif turn > 1 and str(parent_chat_id) not in valid_ids:
             error = "parent_not_previously_valid"
@@ -282,7 +296,7 @@ def ks_statistic(left: list[float], right: list[float]) -> float:
 
 
 def prefix_keys(record: TraceRecord, block_size: int) -> tuple[str, ...]:
-    assert_required_block_size(block_size, "trace_block_size")
+    assert_source_trace_block_size(block_size, "source_trace_block_size")
     complete_blocks = record.input_length // block_size
     if record.trace_format == "raw":
         values = list(record.prefix_values[: complete_blocks * block_size])

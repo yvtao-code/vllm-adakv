@@ -395,7 +395,7 @@ def summarize_results(results_dir: Path) -> dict[str, Any]:
         required_spec_checks = {
             "all_methods_use_identical_evaluation_B",
             "profile_B_is_exact_evaluation_B",
-            "block_sizes_explicit_equal_128",
+            "block_size_semantic_pairs_consistent",
             "wa_stale_fresh_only_profile_diff",
         }
         spec_checks = spec.get("consistency_checks", {})

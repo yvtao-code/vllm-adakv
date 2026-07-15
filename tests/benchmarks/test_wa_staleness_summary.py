@@ -48,7 +48,7 @@ def _build_results(root: Path) -> None:
             "consistency_checks": {
                 "all_methods_use_identical_evaluation_B": True,
                 "profile_B_is_exact_evaluation_B": True,
-                "block_sizes_explicit_equal_128": True,
+                "block_size_semantic_pairs_consistent": True,
                 "wa_stale_fresh_only_profile_diff": True,
             },
         },

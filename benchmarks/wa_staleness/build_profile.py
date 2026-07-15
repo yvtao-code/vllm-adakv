@@ -19,8 +19,10 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from benchmarks.wa_staleness.common import (  # noqa: E402
-    REQUIRED_BLOCK_SIZE,
-    assert_required_block_size,
+    REQUIRED_KV_BLOCK_SIZE,
+    REQUIRED_SOURCE_TRACE_BLOCK_SIZE,
+    assert_kv_block_size,
+    assert_source_trace_block_size,
     dump_json,
 )
 
@@ -50,11 +52,22 @@ def characterize_profile_events(
     request_manifest: list[dict[str, Any]],
     *,
     processed_events: int,
+    source_trace_block_size: int,
+    request_reconstruction_block_size: int,
     profiler_block_size: int,
+    runtime_block_size: int,
     get_hashs_default_block_size: int,
     build_error: Optional[str] = None,
 ) -> dict[str, Any]:
-    assert_required_block_size(profiler_block_size, "profiler_block_size")
+    assert_source_trace_block_size(
+        source_trace_block_size, "source_trace_block_size"
+    )
+    assert_source_trace_block_size(
+        request_reconstruction_block_size,
+        "request_reconstruction_block_size",
+    )
+    assert_kv_block_size(profiler_block_size, "profiler_block_size")
+    assert_kv_block_size(runtime_block_size, "runtime_block_size")
     expected_timestamps: list[float] = []
     for request in request_manifest:
         timestamp = float(request["timestamp"])
@@ -66,8 +79,9 @@ def characterize_profile_events(
     collision_count = expected_events - unique_timestamps
     dropped_events = max(0, expected_events - processed_events)
     block_size_valid = (
-        profiler_block_size == REQUIRED_BLOCK_SIZE
-        and get_hashs_default_block_size == REQUIRED_BLOCK_SIZE
+        source_trace_block_size == request_reconstruction_block_size
+        and profiler_block_size == runtime_block_size
+        and get_hashs_default_block_size == REQUIRED_KV_BLOCK_SIZE
     )
     profile_valid = (
         build_error is None
@@ -81,7 +95,7 @@ def characterize_profile_events(
     if processed_events != expected_events:
         blocking_reasons.append("processed profile events differ from expected events")
     if not block_size_valid:
-        blocking_reasons.append("profile/get_hashs block-size semantics are not 128")
+        blocking_reasons.append("profile block-size semantics are inconsistent")
     if build_error is not None:
         blocking_reasons.append("baseline profile build raised an exception")
 
@@ -94,6 +108,26 @@ def characterize_profile_events(
         "profile_processed_events": processed_events,
         "profile_dropped_or_overwritten_events": dropped_events,
         "profile_block_size": profiler_block_size,
+        "profile_source_trace_block_size": source_trace_block_size,
+        "profile_request_reconstruction_block_size": (
+            request_reconstruction_block_size
+        ),
+        "profile_runtime_block_size": runtime_block_size,
+        "profile_block_size_semantics": {
+            "trace_hash_granularity_tokens": source_trace_block_size,
+            "request_reconstruction_granularity_tokens": (
+                request_reconstruction_block_size
+            ),
+            "profile_kv_block_tokens": profiler_block_size,
+            "runtime_kv_block_tokens": runtime_block_size,
+            "source_matches_reconstruction": (
+                source_trace_block_size == request_reconstruction_block_size
+            ),
+            "profile_matches_runtime": profiler_block_size == runtime_block_size,
+            "trace_hash_ids_reinterpreted": False,
+            "derived_trace_generated": False,
+            "chat_template_reapplied": False,
+        },
         "profile_ttft_semantics": {
             "ttft_mean_raw_value": BASELINE_TTFT_MEAN,
             "extras_prefilled_time_offset_seconds": BASELINE_EXTRAS_OFFSET_SECONDS,
@@ -149,9 +183,24 @@ def build_one_profile(
     output_dir: Path,
     *,
     profiler_block_size: int,
+    runtime_block_size: int,
     seed: int,
 ) -> dict[str, Any]:
-    assert_required_block_size(profiler_block_size, "profiler_block_size")
+    assert_kv_block_size(profiler_block_size, "profiler_block_size")
+    assert_kv_block_size(runtime_block_size, "runtime_block_size")
+    trace_metadata = window_manifest["trace"]
+    source_trace_block_size = trace_metadata["source_trace_block_size"]
+    request_reconstruction_block_size = trace_metadata[
+        "request_reconstruction_block_size"
+    ]
+    assert_source_trace_block_size(
+        source_trace_block_size, "source_trace_block_size"
+    )
+    if source_trace_block_size != request_reconstruction_block_size:
+        raise ValueError(
+            "source_trace_block_size must equal "
+            "request_reconstruction_block_size"
+        )
     entries, requests_path, request_hash = _profile_manifest_entries(
         window_manifest, profile_name
     )
@@ -174,7 +223,7 @@ def build_one_profile(
                 if not isinstance(default, int):
                     raise ValueError("baseline get_hashs block_size has no integer default")
                 get_hashs_default = default
-                assert_required_block_size(
+                assert_kv_block_size(
                     get_hashs_default, "get_hashs_default_block_size"
                 )
 
@@ -183,7 +232,7 @@ def build_one_profile(
                 benchmark_wa.USE_RAW_TOKEN_IDS = trace_format == "raw"
                 random.seed(seed)
                 args = SimpleNamespace(
-                    trace_block_size=REQUIRED_BLOCK_SIZE,
+                    trace_block_size=request_reconstruction_block_size,
                     qwen_trace_file=str(requests_path),
                 )
                 requests = benchmark_wa.RequestsBuilder(tokenizer=None, args=args).build(
@@ -214,7 +263,10 @@ def build_one_profile(
     metadata = characterize_profile_events(
         entries,
         processed_events=processed_events,
+        source_trace_block_size=source_trace_block_size,
+        request_reconstruction_block_size=request_reconstruction_block_size,
         profiler_block_size=profiler_block_size,
+        runtime_block_size=runtime_block_size,
         get_hashs_default_block_size=get_hashs_default,
         build_error=build_error,
     )
@@ -239,9 +291,11 @@ def build_profiles(
     output_dir: Path,
     *,
     profiler_block_size: int,
+    runtime_block_size: int,
     seed: int = 42,
 ) -> dict[str, Any]:
-    assert_required_block_size(profiler_block_size, "profiler_block_size")
+    assert_kv_block_size(profiler_block_size, "profiler_block_size")
+    assert_kv_block_size(runtime_block_size, "runtime_block_size")
     window_manifest = json.loads(window_manifest_path.read_text(encoding="utf-8"))
     metadata = {
         name: build_one_profile(
@@ -249,6 +303,7 @@ def build_profiles(
             name,
             output_dir,
             profiler_block_size=profiler_block_size,
+            runtime_block_size=runtime_block_size,
             seed=seed,
         )
         for name in ("A", "B")
@@ -275,6 +330,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--window-manifest", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--profiler-block-size", type=int, required=True)
+    parser.add_argument("--runtime-block-size", type=int, required=True)
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -285,6 +341,7 @@ def main() -> None:
         args.window_manifest,
         args.output_dir,
         profiler_block_size=args.profiler_block_size,
+        runtime_block_size=args.runtime_block_size,
         seed=args.seed,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))

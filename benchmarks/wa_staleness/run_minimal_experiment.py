@@ -19,7 +19,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from benchmarks.wa_staleness.common import (  # noqa: E402
-    REQUIRED_BLOCK_SIZE,
+    REQUIRED_KV_BLOCK_SIZE,
+    REQUIRED_SOURCE_TRACE_BLOCK_SIZE,
     canonical_sha256,
     dump_json,
     dump_jsonl,
@@ -61,7 +62,8 @@ def validate_experiment_config(config: dict[str, Any]) -> dict[str, int]:
         raise ValueError("block_sizes must be an object")
     resolved: dict[str, int] = {}
     for key in (
-        "trace_block_size",
+        "source_trace_block_size",
+        "request_reconstruction_block_size",
         "profiler_block_size",
         "runtime_block_size",
     ):
@@ -69,10 +71,23 @@ def validate_experiment_config(config: dict[str, Any]) -> dict[str, int]:
         if not isinstance(value, int) or isinstance(value, bool):
             raise ValueError(f"{key} must be an integer")
         resolved[key] = value
-    if len(set(resolved.values())) != 1 or next(iter(resolved.values())) != 128:
+    if (
+        resolved["source_trace_block_size"]
+        != resolved["request_reconstruction_block_size"]
+        or resolved["source_trace_block_size"]
+        != REQUIRED_SOURCE_TRACE_BLOCK_SIZE
+    ):
         raise ValueError(
-            "trace_block_size, profiler_block_size, and runtime_block_size "
-            f"must all be explicitly 128; got {resolved}"
+            "source_trace_block_size and request_reconstruction_block_size "
+            f"must both be explicitly 16; got {resolved}"
+        )
+    if (
+        resolved["profiler_block_size"] != resolved["runtime_block_size"]
+        or resolved["profiler_block_size"] != REQUIRED_KV_BLOCK_SIZE
+    ):
+        raise ValueError(
+            "profiler_block_size and runtime_block_size must both be "
+            f"explicitly 128; got {resolved}"
         )
 
     windows = _required(config, "windows", "configuration")
@@ -145,17 +160,52 @@ def _assert_artifact_consistency(
     validity: dict[str, Any],
     block_sizes: dict[str, int],
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    trace_size = manifest["trace"]["trace_block_size"]
+    trace_metadata = manifest["trace"]
+    source_trace_size = trace_metadata["source_trace_block_size"]
+    reconstruction_size = trace_metadata["request_reconstruction_block_size"]
     profile_a = _profile_validity(validity, "A")
     profile_b = _profile_validity(validity, "B")
     observed = {
-        "trace_block_size": trace_size,
+        "source_trace_block_size": source_trace_size,
+        "request_reconstruction_block_size": reconstruction_size,
         "profiler_block_size_A": profile_a["profile_block_size"],
         "profiler_block_size_B": profile_b["profile_block_size"],
         "runtime_block_size": block_sizes["runtime_block_size"],
     }
-    if any(value != REQUIRED_BLOCK_SIZE for value in observed.values()):
+    expected = {
+        "source_trace_block_size": block_sizes["source_trace_block_size"],
+        "request_reconstruction_block_size": block_sizes[
+            "request_reconstruction_block_size"
+        ],
+        "profiler_block_size_A": block_sizes["profiler_block_size"],
+        "profiler_block_size_B": block_sizes["profiler_block_size"],
+        "runtime_block_size": block_sizes["runtime_block_size"],
+    }
+    if observed != expected:
         raise ValueError(f"Artifact block-size consistency failed: {observed}")
+    for name, profile in (("A", profile_a), ("B", profile_b)):
+        profile_semantics = {
+            "source_trace_block_size": profile[
+                "profile_source_trace_block_size"
+            ],
+            "request_reconstruction_block_size": profile[
+                "profile_request_reconstruction_block_size"
+            ],
+            "runtime_block_size": profile["profile_runtime_block_size"],
+        }
+        expected_semantics = {
+            "source_trace_block_size": block_sizes[
+                "source_trace_block_size"
+            ],
+            "request_reconstruction_block_size": block_sizes[
+                "request_reconstruction_block_size"
+            ],
+            "runtime_block_size": block_sizes["runtime_block_size"],
+        }
+        if profile_semantics != expected_semantics:
+            raise ValueError(
+                f"Profile {name} block-size semantics differ: {profile_semantics}"
+            )
 
     windows = config["windows"]
     selection = manifest["selection"]
@@ -211,6 +261,10 @@ def build_experiment_spec(
         "tokenizer": runtime["tokenizer"],
         "tokenizer_revision": runtime["tokenizer_revision"],
         "seed": runtime["seed"],
+        "source_trace_block_size": block_sizes["source_trace_block_size"],
+        "request_reconstruction_block_size": block_sizes[
+            "request_reconstruction_block_size"
+        ],
         "block_size": block_sizes["runtime_block_size"],
         "num_gpu_blocks_override": runtime.get("num_gpu_blocks_override"),
         "max_model_len": runtime["max_model_len"],
@@ -270,7 +324,7 @@ def build_experiment_spec(
             profile_b["profile_request_manifest_sha256"]
             == evaluation["request_manifest_sha256"]
         ),
-        "block_sizes_explicit_equal_128": True,
+        "block_size_semantic_pairs_consistent": True,
         "wa_stale_fresh_diff_paths": stale_fresh_diff,
         "wa_stale_fresh_only_profile_diff": stale_fresh_diff
         == [WA_PROFILE_PATH],
@@ -920,7 +974,7 @@ def _worker_argument_list(method_config: dict[str, Any]) -> list[str]:
         "--qwen-trace-file",
         str(request_stream["requests_file"]),
         "--trace-block-size",
-        str(execution["block_size"]),
+        str(execution["request_reconstruction_block_size"]),
         "--filename",
         method_config["artifacts"]["metrics"],
     ]

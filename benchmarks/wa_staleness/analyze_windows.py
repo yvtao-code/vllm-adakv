@@ -15,7 +15,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from benchmarks.wa_staleness.common import (  # noqa: E402
-    REQUIRED_BLOCK_SIZE,
+    REQUIRED_SOURCE_TRACE_BLOCK_SIZE,
     TraceRecord,
     canonical_sha256,
     dump_json,
@@ -34,7 +34,8 @@ from benchmarks.wa_staleness.common import (  # noqa: E402
 
 @dataclass(frozen=True)
 class WindowConfig:
-    trace_block_size: int
+    source_trace_block_size: int
+    request_reconstruction_block_size: int
     profile_requests: int = 1000
     evaluation_requests: int = 1000
     hour_seconds: float = 3600.0
@@ -89,13 +90,22 @@ def _write_window(path: Path, name: str, records: list[TraceRecord]) -> None:
 def build_window_manifests(
     trace_path: Path, output_dir: Path, config: WindowConfig
 ) -> dict[str, Any]:
-    if config.trace_block_size != REQUIRED_BLOCK_SIZE:
+    if config.source_trace_block_size != REQUIRED_SOURCE_TRACE_BLOCK_SIZE:
         raise ValueError(
-            f"trace_block_size must be explicitly set to {REQUIRED_BLOCK_SIZE}"
+            "source_trace_block_size must be explicitly set to "
+            f"{REQUIRED_SOURCE_TRACE_BLOCK_SIZE}"
+        )
+    if (
+        config.request_reconstruction_block_size
+        != config.source_trace_block_size
+    ):
+        raise ValueError(
+            "source_trace_block_size must equal "
+            "request_reconstruction_block_size"
         )
     raw_records = load_json_or_jsonl(trace_path)
     valid_records, rejection_counts = normalize_trace(
-        raw_records, config.trace_block_size
+        raw_records, config.source_trace_block_size
     )
     if not valid_records:
         raise ValueError("Trace contains no valid requests")
@@ -164,11 +174,13 @@ def build_window_manifests(
     evaluation_entries = [request_manifest_entry(record) for record in evaluation_b]
     profile_hash = canonical_sha256(profile_entries)
     evaluation_hash = canonical_sha256(evaluation_entries)
-    profile_stats = _window_statistics(profile_a, config.trace_block_size)
-    evaluation_stats = _window_statistics(evaluation_b, config.trace_block_size)
+    profile_stats = _window_statistics(profile_a, config.source_trace_block_size)
+    evaluation_stats = _window_statistics(
+        evaluation_b, config.source_trace_block_size
+    )
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "trace": {
             "path": str(trace_path.resolve()),
             "sha256": file_sha256(trace_path),
@@ -179,7 +191,10 @@ def build_window_manifests(
             "start_timestamp": start,
             "end_timestamp": end,
             "span_seconds": span,
-            "trace_block_size": config.trace_block_size,
+            "source_trace_block_size": config.source_trace_block_size,
+            "request_reconstruction_block_size": (
+                config.request_reconstruction_block_size
+            ),
         },
         "selection": {
             "boundary_mode": boundary_mode,
@@ -274,7 +289,10 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--trace-block-size", type=int, required=True)
+    parser.add_argument("--source-trace-block-size", type=int, required=True)
+    parser.add_argument(
+        "--request-reconstruction-block-size", type=int, required=True
+    )
     parser.add_argument("--profile-requests", type=int, default=1000)
     parser.add_argument("--evaluation-requests", type=int, default=1000)
     parser.add_argument("--allow-midpoint-fallback", action="store_true")
@@ -297,7 +315,10 @@ def main() -> None:
         args.trace,
         args.output_dir,
         WindowConfig(
-            trace_block_size=args.trace_block_size,
+            source_trace_block_size=args.source_trace_block_size,
+            request_reconstruction_block_size=(
+                args.request_reconstruction_block_size
+            ),
             profile_requests=args.profile_requests,
             evaluation_requests=args.evaluation_requests,
             allow_midpoint_fallback=args.allow_midpoint_fallback,

@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from benchmarks.wa_staleness.run_minimal_experiment import (
+    _worker_argument_list,
+    build_experiment_spec,
     choose_cache_pressure_trial,
     compare_request_sequences,
     execute_experiment,
@@ -22,7 +24,8 @@ def _config() -> dict:
         "schema_version": 1,
         "experiment": {"name": "runner-test"},
         "block_sizes": {
-            "trace_block_size": 128,
+            "source_trace_block_size": 16,
+            "request_reconstruction_block_size": 16,
             "profiler_block_size": 128,
             "runtime_block_size": 128,
         },
@@ -63,7 +66,11 @@ def _config() -> dict:
 
 def _manifest() -> dict:
     return {
-        "trace": {"trace_block_size": 128, "format": "hash"},
+        "trace": {
+            "source_trace_block_size": 16,
+            "request_reconstruction_block_size": 16,
+            "format": "hash",
+        },
         "selection": {
             "boundary_mode": "fixed_one_hour_boundary",
             "allow_midpoint_fallback": False,
@@ -95,6 +102,9 @@ def _validity() -> dict:
         "profiles": {
             "A": {
                 "profile_block_size": 128,
+                "profile_source_trace_block_size": 16,
+                "profile_request_reconstruction_block_size": 16,
+                "profile_runtime_block_size": 128,
                 "profile_valid": True,
                 "profile_request_manifest_sha256": "profile-a-hash",
                 "profile_output_file": "profile_A.json",
@@ -102,6 +112,9 @@ def _validity() -> dict:
             },
             "B": {
                 "profile_block_size": 128,
+                "profile_source_trace_block_size": 16,
+                "profile_request_reconstruction_block_size": 16,
+                "profile_runtime_block_size": 128,
                 "profile_valid": True,
                 "profile_request_manifest_sha256": "evaluation-b-hash",
                 "profile_output_file": "profile_B.json",
@@ -116,6 +129,15 @@ def _write(path: Path, value: dict) -> None:
 
 
 class MinimalExperimentRunnerTests(unittest.TestCase):
+    def test_worker_uses_16_for_reconstruction_and_128_for_runtime(self):
+        spec = build_experiment_spec(_config(), _manifest(), _validity())
+        method = dict(spec["methods"]["LRU"])
+        method["trace_format"] = "hash"
+        method["artifacts"] = {"metrics": "metrics.jsonl"}
+        arguments = _worker_argument_list(method)
+        self.assertEqual(arguments[arguments.index("--trace-block-size") + 1], "16")
+        self.assertEqual(arguments[arguments.index("--block-size") + 1], "128")
+
     def test_request_identity_checks_all_required_fields(self):
         expected = [
             {
