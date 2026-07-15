@@ -122,6 +122,35 @@ def _build_results(root: Path) -> None:
 
 
 class ResultSummaryTests(unittest.TestCase):
+    def test_unfinished_request_is_excluded_from_metric_aggregation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _build_results(root)
+            worker_path = root / "raw/lru/worker_status.json"
+            _write(
+                worker_path,
+                {
+                    "valid": False,
+                    "request_count": 2,
+                    "completed_request_count": 1,
+                    "failed_request_count": 1,
+                    "failed_request_ids": ["unfinished"],
+                    "unfinished_request_ids": ["unfinished"],
+                    "run_wall_time_seconds": 2.0,
+                    "evaluation_end_timestamp": 200.0,
+                },
+            )
+            _write(
+                root / "raw/lru/metrics-raw.json",
+                [{"fixed_prompt_len": 100, "metrics": {"hit_tokens": 40}}],
+            )
+            result = summarize_results(root)
+            lru = result["summary"]["methods"]["LRU"]
+            self.assertEqual(lru["metrics"]["prompt_tokens"], 100)
+            self.assertEqual(lru["metrics"]["cached_prompt_tokens"], 40)
+            self.assertEqual(lru["metrics"]["throughput"], 0.5)
+            self.assertFalse(result["validity"]["experiment_valid"])
+
     def test_summary_uses_documented_token_formula_and_reuse_windows(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -217,11 +217,14 @@ def summarize_method(results_dir: Path, method: str) -> dict[str, Any]:
         }
 
     request_count = worker.get("request_count")
+    completed_count = worker.get("completed_request_count")
     failed_count = worker.get("failed_request_count")
     request_counts_valid = (
         isinstance(request_count, int)
+        and isinstance(completed_count, int)
         and isinstance(failed_count, int)
-        and request_count == len(raw_requests)
+        and completed_count == len(raw_requests)
+        and completed_count + failed_count == request_count
         and 0 <= failed_count <= request_count
     )
     row["request_count"] = request_count if isinstance(request_count, int) else None
@@ -261,10 +264,10 @@ def summarize_method(results_dir: Path, method: str) -> dict[str, Any]:
         isinstance(wall_time, (int, float))
         and wall_time > 0
         and isinstance(request_count, int)
-        and isinstance(failed_count, int)
+        and isinstance(completed_count, int)
     )
     row["throughput"] = (
-        (request_count - failed_count) / wall_time if throughput_valid else None
+        completed_count / wall_time if throughput_valid else None
     )
     availability["throughput"] = _availability(
         throughput_valid,

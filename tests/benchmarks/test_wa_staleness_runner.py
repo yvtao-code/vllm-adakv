@@ -11,10 +11,12 @@ from types import SimpleNamespace
 from benchmarks.wa_staleness.run_minimal_experiment import (
     _worker_argument_list,
     build_experiment_spec,
+    classify_request_completion,
     choose_cache_pressure_trial,
     compare_request_sequences,
     execute_experiment,
     log_indicates_oom,
+    log_indicates_python_traceback,
     run_cache_pressure_selection,
 )
 
@@ -129,6 +131,35 @@ def _write(path: Path, value: dict) -> None:
 
 
 class MinimalExperimentRunnerTests(unittest.TestCase):
+    def test_partial_output_only_is_invalid_and_excluded(self):
+        request = SimpleNamespace(chat_id="partial", id="0", output=None)
+        # A non-empty partial output list is deliberately irrelevant: the
+        # baseline only sets request.output after RequestOutput.finished.
+        partial_outputs = {"0": [object()]}
+        self.assertTrue(partial_outputs["0"])
+        result = classify_request_completion([request], 1)
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["completed_request_count"], 0)
+        self.assertEqual(result["failed_request_ids"], ["partial"])
+        self.assertEqual(result["unfinished_request_ids"], ["partial"])
+        self.assertEqual(result["finished_requests"], [])
+
+    def test_finished_output_is_valid(self):
+        request = SimpleNamespace(chat_id="finished", id="0", output=[1])
+        result = classify_request_completion([request], 1)
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["completed_request_count"], 1)
+        self.assertEqual(result["finished_requests"], [request])
+
+    def test_partial_success_invalidates_entire_method(self):
+        finished = SimpleNamespace(chat_id="finished", id="0", output=[1])
+        unfinished = SimpleNamespace(chat_id="unfinished", id="1", output=None)
+        result = classify_request_completion([finished, unfinished], 2)
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["finished_requests"], [finished])
+        self.assertEqual(result["failed_request_count"], 1)
+        self.assertEqual(result["unfinished_request_ids"], ["unfinished"])
+
     def test_worker_uses_16_for_reconstruction_and_128_for_runtime(self):
         spec = build_experiment_spec(_config(), _manifest(), _validity())
         method = dict(spec["methods"]["LRU"])
@@ -164,6 +195,45 @@ class MinimalExperimentRunnerTests(unittest.TestCase):
         self.assertTrue(log_indicates_oom("torch.OutOfMemoryError: CUDA failed"))
         self.assertTrue(log_indicates_oom("CUDA out of memory"))
         self.assertFalse(log_indicates_oom("ordinary runtime error"))
+
+    def test_python_traceback_detection(self):
+        self.assertTrue(
+            log_indicates_python_traceback(
+                "Traceback (most recent call last):\nValueError: failed"
+            )
+        )
+        self.assertFalse(log_indicates_python_traceback("ordinary runtime error"))
+
+    def test_traceback_invalidates_method_even_if_worker_claims_valid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "config.yaml"
+            manifest_path = root / "manifest.json"
+            validity_path = root / "validity.json"
+            output_dir = root / "results"
+            _write(config_path, _config())
+            _write(manifest_path, _manifest())
+            _write(validity_path, _validity())
+
+            def fake_runner(command, **kwargs):
+                method = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+                _write(Path(method["artifacts"]["worker_status"]), {"valid": True})
+                kwargs["stdout"].write(
+                    "Traceback (most recent call last):\nValueError: hidden failure\n"
+                )
+                kwargs["stdout"].flush()
+                return SimpleNamespace(returncode=0)
+
+            status = execute_experiment(
+                config_path,
+                manifest_path,
+                validity_path,
+                output_dir,
+                process_runner=fake_runner,
+            )
+            self.assertFalse(status["valid"])
+            self.assertTrue(status["methods"]["LRU"]["python_traceback_detected"])
+            self.assertFalse(status["methods"]["LRU"]["valid"])
 
     def test_oom_preserves_log_and_stops_remaining_methods(self):
         with tempfile.TemporaryDirectory() as directory:

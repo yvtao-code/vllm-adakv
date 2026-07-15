@@ -547,6 +547,41 @@ def log_indicates_oom(log_text: str) -> bool:
     )
 
 
+def log_indicates_python_traceback(log_text: str) -> bool:
+    """Recognize the standard header emitted by Python's traceback module."""
+    return "traceback (most recent call last):" in log_text.lower()
+
+
+def classify_request_completion(
+    requests: list[Any], accepted_request_count: int
+) -> dict[str, Any]:
+    """Apply benchmark_wa's finished-output contract without using partials."""
+    finished = [request for request in requests if request.output is not None]
+    unfinished = [request for request in requests if request.output is None]
+
+    def external_id(request: Any) -> str:
+        value = getattr(request, "chat_id", None)
+        if value is None:
+            value = getattr(request, "id", None)
+        return str(value)
+
+    unfinished_ids = [external_id(request) for request in unfinished]
+    completed_count = len(finished)
+    return {
+        "valid": (
+            len(requests) == accepted_request_count
+            and completed_count == accepted_request_count
+        ),
+        "accepted_request_count": accepted_request_count,
+        "request_count": len(requests),
+        "completed_request_count": completed_count,
+        "failed_request_count": accepted_request_count - completed_count,
+        "failed_request_ids": list(unfinished_ids),
+        "unfinished_request_ids": unfinished_ids,
+        "finished_requests": finished,
+    }
+
+
 def validate_cache_pressure_config(config: dict[str, Any]) -> dict[str, Any]:
     pressure = _required(config, "cache_pressure", "configuration")
     candidates = _required(
@@ -746,6 +781,7 @@ def run_cache_pressure_selection(
             )
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
         oom = log_indicates_oom(log_text)
+        traceback_detected = log_indicates_python_traceback(log_text)
         worker_status_path = Path(method_config["artifacts"]["worker_status"])
         worker_valid = False
         if worker_status_path.exists():
@@ -770,6 +806,7 @@ def run_cache_pressure_selection(
             completed.returncode == 0
             and worker_valid
             and not oom
+            and not traceback_detected
             and total_evictions > 0
             and token_hit_rate is not None
             and pressure["minimum_token_hit_rate"] < token_hit_rate
@@ -785,6 +822,7 @@ def run_cache_pressure_selection(
             "num_gpu_blocks_override": candidate,
             "returncode": completed.returncode,
             "oom": oom,
+            "python_traceback_detected": traceback_detected,
             "worker_valid": worker_valid,
             "total_evictions": total_evictions,
             "lru_token_hit_rate": token_hit_rate,
@@ -912,6 +950,7 @@ def execute_experiment(
             )
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
         oom = log_indicates_oom(log_text)
+        traceback_detected = log_indicates_python_traceback(log_text)
         worker_status_path = Path(method_config["artifacts"]["worker_status"])
         worker_status = (
             json.loads(worker_status_path.read_text(encoding="utf-8"))
@@ -921,9 +960,15 @@ def execute_experiment(
         method_status = {
             "returncode": completed.returncode,
             "oom": oom,
+            "python_traceback_detected": traceback_detected,
             "log": str(log_path),
             "worker_status": worker_status,
-            "valid": completed.returncode == 0 and not oom and worker_status["valid"],
+            "valid": (
+                completed.returncode == 0
+                and not oom
+                and not traceback_detected
+                and worker_status["valid"]
+            ),
         }
         status["methods"][method] = method_status
         status["gpu_execution_performed"] = True
@@ -932,7 +977,12 @@ def execute_experiment(
             reason = (
                 f"{method} encountered OOM; configuration was preserved and stopped"
                 if oom
-                else f"{method} failed; remaining methods were not run"
+                else (
+                    f"{method} emitted a Python traceback; remaining methods "
+                    "were not run"
+                    if traceback_detected
+                    else f"{method} failed; remaining methods were not run"
+                )
             )
             status["blocking_reasons"].append(reason)
             break
@@ -1068,6 +1118,8 @@ def run_worker(method_config_path: Path) -> int:
                     "valid": False,
                     "blocking_reason": "Evaluation B request reconstruction mismatch",
                     "request_audit": artifacts["request_audit"],
+                    "failed_request_ids": [],
+                    "unfinished_request_ids": [],
                 },
             )
             return 3
@@ -1079,29 +1131,32 @@ def run_worker(method_config_path: Path) -> int:
         )
         run_wall_time_seconds = time.perf_counter() - run_start
         evaluation_end_timestamp = time.time()
+        completion = classify_request_completion(requests, len(expected))
+        finished_requests = completion.pop("finished_requests")
+        finished_outputs = {
+            request.id: outputs.get(request.id, []) for request in finished_requests
+        }
         benchmark_wa.print_metrics(
             args=args,
-            requests=requests,
-            outputs=outputs,
+            requests=finished_requests,
+            outputs=finished_outputs,
             prompt_durations=prompt_durations,
             decode_durations=decode_durations,
             requests_each_step=requests_each_step,
             verbose=False,
             filename=args.filename,
         )
-        completed_requests = sum(bool(outputs.get(request.id)) for request in requests)
         worker_status = {
-            "valid": completed_requests == len(requests),
-            "request_count": len(requests),
-            "completed_request_count": completed_requests,
-            "failed_request_count": len(requests) - completed_requests,
+            **completion,
             "metrics": args.filename,
             "run_wall_time_seconds": run_wall_time_seconds,
             "evaluation_start_timestamp": evaluation_start_timestamp,
             "evaluation_end_timestamp": evaluation_end_timestamp,
         }
         if not worker_status["valid"]:
-            worker_status["blocking_reason"] = "Not all requests produced output"
+            worker_status["blocking_reason"] = (
+                "Not all accepted requests produced a finished RequestOutput"
+            )
         dump_json(status_path, worker_status)
         return 0 if worker_status["valid"] else 4
     except BaseException as exc:
@@ -1111,6 +1166,8 @@ def run_worker(method_config_path: Path) -> int:
             {
                 "valid": False,
                 "blocking_reason": f"{type(exc).__name__}: {exc}",
+                "failed_request_ids": [],
+                "unfinished_request_ids": [],
             },
         )
         return 1
