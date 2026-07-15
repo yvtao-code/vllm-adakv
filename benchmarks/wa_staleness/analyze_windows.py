@@ -113,7 +113,8 @@ def build_window_manifests(
     end = valid_records[-1].timestamp
     span = end - start
     required_span = 2 * config.hour_seconds
-    if span >= required_span:
+    trace_end_tolerance_seconds = 1.0
+    if span + trace_end_tolerance_seconds >= required_span:
         boundary_mode = "fixed_one_hour_boundary"
         boundary = start + config.hour_seconds
         profile_candidates = [record for record in valid_records if record.timestamp < boundary]
@@ -191,6 +192,9 @@ def build_window_manifests(
             "start_timestamp": start,
             "end_timestamp": end,
             "span_seconds": span,
+            "required_span_seconds": required_span,
+            "coverage_shortfall_seconds": max(0.0, required_span - span),
+            "fixed_boundary_tolerance_seconds": trace_end_tolerance_seconds,
             "source_trace_block_size": config.source_trace_block_size,
             "request_reconstruction_block_size": (
                 config.request_reconstruction_block_size
