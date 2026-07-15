@@ -406,7 +406,8 @@ def summarize_results(results_dir: Path) -> dict[str, Any]:
             spec_checks.get(key) is True for key in required_spec_checks
         )
         checks["cache_pressure_selection_valid"] = bool(
-            trials.get("selection_valid")
+            trials.get("selection_complete")
+            and trials.get("selection_valid")
             and not trials.get("wa_results_consulted", True)
         )
         method_configs = {
@@ -432,7 +433,7 @@ def summarize_results(results_dir: Path) -> dict[str, Any]:
         checks["saved_method_cache_capacity_identical"] = (
             len(capacities) == 1
             and next(iter(capacities), None)
-            == trials.get("selected_num_gpu_blocks_override")
+            == trials.get("selected_candidate")
         )
         audits = [
             _read_json(

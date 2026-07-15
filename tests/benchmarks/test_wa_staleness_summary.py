@@ -56,8 +56,10 @@ def _build_results(root: Path) -> None:
     _write(
         root / "cache_pressure_trials.json",
         {
+            "selection_complete": True,
             "selection_valid": True,
             "wa_results_consulted": False,
+            "selected_candidate": 512,
             "selected_num_gpu_blocks_override": 512,
         },
     )

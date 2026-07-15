@@ -127,7 +127,21 @@ def _validity() -> dict:
 
 
 def _write(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def _write_complete_selection(output_dir: Path, candidate: int = 512) -> None:
+    _write(
+        output_dir / "cache_pressure_trials.json",
+        {
+            "selection_complete": True,
+            "selection_valid": True,
+            "selected_candidate": candidate,
+            "selected_num_gpu_blocks_override": candidate,
+            "wa_results_consulted": False,
+        },
+    )
 
 
 class MinimalExperimentRunnerTests(unittest.TestCase):
@@ -214,6 +228,7 @@ class MinimalExperimentRunnerTests(unittest.TestCase):
             _write(config_path, _config())
             _write(manifest_path, _manifest())
             _write(validity_path, _validity())
+            _write_complete_selection(output_dir)
 
             def fake_runner(command, **kwargs):
                 method = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
@@ -245,6 +260,7 @@ class MinimalExperimentRunnerTests(unittest.TestCase):
             _write(config_path, _config())
             _write(manifest_path, _manifest())
             _write(validity_path, _validity())
+            _write_complete_selection(output_dir)
             calls: list[list[str]] = []
 
             def fake_runner(command, **kwargs):
@@ -372,6 +388,11 @@ class MinimalExperimentRunnerTests(unittest.TestCase):
             )
             self.assertEqual(attempts, [100, 200, 300])
             self.assertEqual(result["selected_num_gpu_blocks_override"], 300)
+            self.assertEqual(result["selected_candidate"], 300)
+            self.assertTrue(result["selection_complete"])
+            self.assertEqual(result["selection_status"], "preferred_selected")
+            self.assertEqual(result["evaluated_candidate_count"], 3)
+            self.assertEqual(result["total_candidate_count"], 3)
             self.assertTrue(result["selection_preferred"])
             self.assertFalse(result["wa_results_consulted"])
             saved = json.loads(
@@ -385,6 +406,208 @@ class MinimalExperimentRunnerTests(unittest.TestCase):
             {"eligible": True, "preferred_hit_rate": False, "ordinal": 1},
         ]
         self.assertIs(choose_cache_pressure_trial(trials), trials[0])
+
+    def test_fallback_is_published_only_after_all_candidates_are_exhausted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "config.yaml"
+            manifest_path = root / "manifest.json"
+            validity_path = root / "validity.json"
+            evaluation_path = root / "evaluation.jsonl"
+            output_dir = root / "results"
+            config = _config()
+            manifest = _manifest()
+            expected = []
+            raw = []
+            for index in range(100):
+                expected.append(
+                    {
+                        "request_id": str(index),
+                        "input_length": 128,
+                        "output_length": 8,
+                        "timestamp": 3601.0 + index,
+                    }
+                )
+                raw.append(
+                    {
+                        "hash_ids": [index],
+                        "timestamp": 3601.0 + index,
+                        "input_length": 128,
+                        "output_length": 8,
+                        "type": "chat",
+                        "chat_id": str(index),
+                        "turn": 1,
+                        "parent_chat_id": -1,
+                    }
+                )
+            evaluation_path.write_text(
+                "".join(json.dumps(item) + "\n" for item in raw),
+                encoding="utf-8",
+            )
+            manifest["windows"]["evaluation_B"]["requests"] = expected
+            manifest["windows"]["evaluation_B"]["requests_file"] = str(
+                evaluation_path
+            )
+            _write(config_path, config)
+            _write(manifest_path, manifest)
+            _write(validity_path, _validity())
+            attempts: list[int] = []
+
+            def fake_runner(command, **kwargs):
+                method = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+                candidate = method["execution_config"]["num_gpu_blocks_override"]
+                attempts.append(candidate)
+                hit_rate = {100: 0.05, 200: 0.8, 300: 0.9}[candidate]
+                _write(Path(method["artifacts"]["worker_status"]), {"valid": True})
+                _write(
+                    Path(method["artifacts"]["metrics"]),
+                    {"all": {"extras": {"hit_rate": hit_rate}}},
+                )
+                Path(method["diagnostics"]["path"]).write_text(
+                    json.dumps({"event_type": "eviction"}) + "\n",
+                    encoding="utf-8",
+                )
+                kwargs["stdout"].write("smoke completed\n")
+                kwargs["stdout"].flush()
+                return SimpleNamespace(returncode=0)
+
+            result = run_cache_pressure_selection(
+                config_path,
+                manifest_path,
+                validity_path,
+                output_dir,
+                process_runner=fake_runner,
+            )
+            self.assertEqual(attempts, [100, 200, 300])
+            self.assertTrue(result["selection_complete"])
+            self.assertTrue(result["selection_valid"])
+            self.assertEqual(result["selected_candidate"], 100)
+            self.assertEqual(
+                result["selection_status"], "fallback_selected_after_exhaustion"
+            )
+
+    def test_interrupted_search_does_not_publish_internal_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "config.yaml"
+            manifest_path = root / "manifest.json"
+            validity_path = root / "validity.json"
+            evaluation_path = root / "evaluation.jsonl"
+            output_dir = root / "results"
+            manifest = _manifest()
+            manifest["windows"]["evaluation_B"]["requests"] = [
+                {
+                    "request_id": str(index),
+                    "input_length": 128,
+                    "output_length": 8,
+                    "timestamp": 3601.0 + index,
+                }
+                for index in range(100)
+            ]
+            evaluation_path.write_text(
+                "".join(
+                    json.dumps(
+                        {
+                            "hash_ids": [index],
+                            "timestamp": 3601.0 + index,
+                            "input_length": 128,
+                            "output_length": 8,
+                            "type": "chat",
+                            "chat_id": str(index),
+                            "turn": 1,
+                            "parent_chat_id": -1,
+                        }
+                    )
+                    + "\n"
+                    for index in range(100)
+                ),
+                encoding="utf-8",
+            )
+            manifest["windows"]["evaluation_B"]["requests_file"] = str(
+                evaluation_path
+            )
+            _write(config_path, _config())
+            _write(manifest_path, manifest)
+            _write(validity_path, _validity())
+            calls = 0
+
+            def fake_runner(command, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("interrupted")
+                method = json.loads(Path(command[-1]).read_text(encoding="utf-8"))
+                _write(Path(method["artifacts"]["worker_status"]), {"valid": True})
+                _write(
+                    Path(method["artifacts"]["metrics"]),
+                    {"all": {"extras": {"hit_rate": 0.05}}},
+                )
+                Path(method["diagnostics"]["path"]).write_text(
+                    json.dumps({"event_type": "eviction"}) + "\n",
+                    encoding="utf-8",
+                )
+                return SimpleNamespace(returncode=0)
+
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                run_cache_pressure_selection(
+                    config_path,
+                    manifest_path,
+                    validity_path,
+                    output_dir,
+                    process_runner=fake_runner,
+                )
+            saved = json.loads(
+                (output_dir / "cache_pressure_trials.json").read_text()
+            )
+            self.assertFalse(saved["selection_complete"])
+            self.assertFalse(saved["selection_valid"])
+            self.assertIsNone(saved["selected_candidate"])
+            self.assertEqual(saved["selection_status"], "search_interrupted")
+
+    def test_executor_rejects_selected_candidate_when_incomplete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / "config.yaml"
+            manifest_path = root / "manifest.json"
+            validity_path = root / "validity.json"
+            output_dir = root / "results"
+            _write(config_path, _config())
+            _write(manifest_path, _manifest())
+            _write(validity_path, _validity())
+            _write(
+                output_dir / "cache_pressure_trials.json",
+                {
+                    "selection_complete": False,
+                    "selection_valid": True,
+                    "selected_candidate": 512,
+                },
+            )
+            calls = []
+
+            def fake_runner(command, **kwargs):
+                calls.append(command)
+                return SimpleNamespace(returncode=0)
+
+            status = execute_experiment(
+                config_path,
+                manifest_path,
+                validity_path,
+                output_dir,
+                process_runner=fake_runner,
+            )
+            self.assertFalse(status["valid"])
+            self.assertEqual(calls, [])
+            self.assertIn("not complete and valid", status["blocking_reasons"][0])
+
+    def test_oom_trial_cannot_be_fallback(self):
+        trials = [
+            {
+                "eligible": True,
+                "preferred_hit_rate": False,
+                "oom": True,
+            }
+        ]
+        self.assertIsNone(choose_cache_pressure_trial(trials))
 
 
 if __name__ == "__main__":
