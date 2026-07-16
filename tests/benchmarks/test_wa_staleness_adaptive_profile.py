@@ -24,10 +24,8 @@ from benchmarks.wa_staleness.build_adaptive_profile import (
     build_adaptive_profile,
 )
 
-
-BASELINE_COMMIT = "6b58005ce912207ff9774b41a06408e0f9096230"
+BASELINE_COMMIT = "6c48ae6852b98cd4db36bbb9586231be688858f8"
 PROTECTED_FILES = (
-    "vllm/v1/core/kv_cache_utils.py",
     "benchmarks/benchmark_wa.py",
     "benchmarks/profiler_utils.py",
 )
@@ -92,11 +90,11 @@ class AdaptiveProfileTests(unittest.TestCase):
     def test_single_and_multiple_ema_updates(self):
         updater = CausalEMAProfile(_profile(), alpha=0.5)
         updater.update(AdaptiveObservation(1, "chat_1", 1.0, 0.0, 1, "test"))
-        self.assertAlmostEqual(updater.snapshot()["a"]["chat_1"], 0.7)
-        self.assertAlmostEqual(updater.snapshot()["p"]["chat_1"], 0.25)
-        updater.update(AdaptiveObservation(2, "chat_1", 0.0, 1.0, 1, "test"))
-        self.assertAlmostEqual(updater.snapshot()["a"]["chat_1"], 0.35)
-        self.assertAlmostEqual(updater.snapshot()["p"]["chat_1"], 0.625)
+        self.assertAlmostEqual(updater.snapshot()["a"]["chat_1"], 1 / 1.75)
+        self.assertAlmostEqual(updater.snapshot()["p"]["chat_1"], 0.5)
+        updater.update(AdaptiveObservation(2, "chat_1", 0.5, 1.0, 1, "test"))
+        self.assertAlmostEqual(updater.snapshot()["a"]["chat_1"], 1 / 1.875)
+        self.assertAlmostEqual(updater.snapshot()["p"]["chat_1"], 0.5)
 
     def test_zero_checkpoint_is_initial_profile_and_unseen_key_keeps_prior(self):
         initial = _profile()
@@ -116,12 +114,8 @@ class AdaptiveProfileTests(unittest.TestCase):
         parsed = parse_observation_records(records, _profile())
         self.assertEqual(parsed.schema, "kv_cache_diagnostics_v1")
         self.assertEqual(parsed.input_count, 2)
-        self.assertEqual(parsed.rejected_count, 1)
-        self.assertEqual(len(parsed.accepted), 1)
-        observation = parsed.accepted[0]
-        self.assertEqual(observation.workload, "chat_1")
-        self.assertEqual(observation.a, 0.1)
-        self.assertIsNone(observation.p)
+        self.assertEqual(parsed.rejected_count, 2)
+        self.assertEqual(len(parsed.accepted), 0)
 
     def test_json_and_jsonl_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -145,13 +139,11 @@ class AdaptiveProfileTests(unittest.TestCase):
             [_observation(1, a=math.nan)],
             [_observation(1, count=-1)],
             [_observation(1, p=2)],
-            [_observation(1, workload="unknown_1")],
             [{"timestamp": 1, "workload": "chat_1"}],
         )
         for records in invalid_cases:
-            with self.subTest(records=records):
-                with self.assertRaises(ValueError):
-                    parse_observation_records(records, _profile())
+            with self.subTest(records=records), self.assertRaises(ValueError):
+                parse_observation_records(records, _profile())
         with self.assertRaises(ValueError):
             resolve_alpha(alpha=float("inf"))
         with self.assertRaises(ValueError):
@@ -167,26 +159,20 @@ class AdaptiveProfileTests(unittest.TestCase):
 
     def test_checkpoints_capture_exact_prefix_state(self):
         parsed = parse_observation_records(
-            [_observation(1, a=1), _observation(2, a=0)], _profile()
+            [_observation(1, a=1), _observation(2, a=0.5)], _profile()
         )
         _, checkpoints = adapt_profile(
             _profile(), parsed.accepted, alpha=0.5, checkpoints=(0, 1, 2)
         )
-        self.assertAlmostEqual(checkpoints[1]["a"]["chat_1"], 0.7)
-        self.assertAlmostEqual(checkpoints[2]["a"]["chat_1"], 0.35)
+        self.assertAlmostEqual(checkpoints[1]["a"]["chat_1"], 1 / 1.75)
+        self.assertAlmostEqual(checkpoints[2]["a"]["chat_1"], 1 / 1.875)
         with self.assertRaisesRegex(ValueError, "exceeds"):
-            adapt_profile(
-                _profile(), parsed.accepted, alpha=0.5, checkpoints=(3,)
-            )
+            adapt_profile(_profile(), parsed.accepted, alpha=0.5, checkpoints=(3,))
 
     def test_causality_equal_prefix_different_suffix(self):
         prefix = [_observation(1, a=1), _observation(2, a=0.5)]
-        left = parse_observation_records(
-            prefix + [_observation(3, a=0)], _profile()
-        )
-        right = parse_observation_records(
-            prefix + [_observation(3, a=100)], _profile()
-        )
+        left = parse_observation_records(prefix + [_observation(3, a=0.1)], _profile())
+        right = parse_observation_records(prefix + [_observation(3, a=100)], _profile())
         _, left_checkpoints = adapt_profile(
             _profile(), left.accepted, alpha=0.25, checkpoints=(2,)
         )

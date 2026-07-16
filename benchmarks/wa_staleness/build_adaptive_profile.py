@@ -61,9 +61,7 @@ def build_adaptive_profile(
     oracle_profile_path: Optional[Path] = None,
     git_commit: Optional[str] = None,
 ) -> dict[str, Any]:
-    resolved_alpha, resolved_half_life = resolve_alpha(
-        alpha=alpha, half_life=half_life
-    )
+    resolved_alpha, resolved_half_life = resolve_alpha(alpha=alpha, half_life=half_life)
     normalized_checkpoints = normalize_checkpoints(list(checkpoints))
     initial_profile = _load_profile(initial_profile_path, "initial_profile")
     parsed = load_observations(observations_path, initial_profile)
@@ -136,9 +134,7 @@ def build_adaptive_profile(
         "checkpoint_outputs": checkpoint_outputs,
         "block_size_semantics": {
             "source_trace_block_size": SOURCE_TRACE_BLOCK_SIZE,
-            "request_reconstruction_block_size": (
-                REQUEST_RECONSTRUCTION_BLOCK_SIZE
-            ),
+            "request_reconstruction_block_size": (REQUEST_RECONSTRUCTION_BLOCK_SIZE),
             "profile_block_size": PROFILE_BLOCK_SIZE,
             "runtime_block_size": RUNTIME_BLOCK_SIZE,
         },
@@ -148,13 +144,13 @@ def build_adaptive_profile(
         ),
         "observation_semantics": {
             "wa_profile_observation_v1": (
-                "exact fields timestamp, workload, a, p, count; count applies "
-                "the same causal EMA observation repeatedly"
+                "exact fields timestamp, workload, a, p, count; observed "
+                "mean delay is 1/a, EMA updates mean delay, and Profile A p "
+                "is preserved"
             ),
             "kv_cache_diagnostics_v1": (
-                "exact diagnostics schema; reuse_after_eviction supplies "
-                "a=1/reuse_delay_seconds; eviction is rejected for updates; "
-                "p is unchanged because diagnostics has no causal denominator"
+                "exact diagnostics schema; eviction and reuse_after_eviction "
+                "are diagnostics-only and rejected for AdaKV-a updates"
             ),
         },
         "state_key_uses_block_id": False,
@@ -198,9 +194,7 @@ def _parse_checkpoints(value: str) -> tuple[int, ...]:
     if not value.strip():
         return ()
     try:
-        return normalize_checkpoints(
-            [int(item.strip()) for item in value.split(",")]
-        )
+        return normalize_checkpoints([int(item.strip()) for item in value.split(",")])
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
@@ -213,9 +207,7 @@ def parse_args() -> argparse.Namespace:
     rate = parser.add_mutually_exclusive_group(required=True)
     rate.add_argument("--alpha", type=float)
     rate.add_argument("--half-life", type=float)
-    parser.add_argument(
-        "--checkpoints", type=_parse_checkpoints, default=(0,)
-    )
+    parser.add_argument("--checkpoints", type=_parse_checkpoints, default=(0,))
     parser.add_argument("--oracle-profile", type=Path)
     return parser.parse_args()
 
@@ -242,7 +234,10 @@ def main() -> None:
                 "blocking_reasons": [f"{type(exc).__name__}: {exc}"],
             },
         )
-        print(f"adaptive profile build failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(
+            f"adaptive profile build failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
         raise SystemExit(2) from exc
     print(json.dumps(result["manifest"], indent=2, sort_keys=True))
 

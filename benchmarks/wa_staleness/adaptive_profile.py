@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,8 +82,8 @@ def resolve_alpha(
         # alpha = 1 - 0.5 ** (1 / half_life)
         return 1.0 - 0.5 ** (1.0 / resolved_half_life), resolved_half_life
     resolved_alpha = _finite_number(alpha, "alpha")
-    if not 0 < resolved_alpha <= 1:
-        raise ValueError("alpha must be in (0, 1]")
+    if not 0 <= resolved_alpha <= 1:
+        raise ValueError("alpha must be in [0, 1]")
     return resolved_alpha, None
 
 
@@ -102,8 +101,6 @@ def normalize_checkpoints(checkpoints: list[int]) -> tuple[int, ...]:
 def _validate_workload(workload: Any, profile_keys: set[str]) -> str:
     if not isinstance(workload, str) or not workload:
         raise ValueError("workload must be a non-empty string")
-    if workload not in profile_keys:
-        raise ValueError(f"workload {workload!r} is absent from the initial profile")
     return workload
 
 
@@ -121,8 +118,8 @@ def _parse_direct_observation(
     count = record["count"]
     if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
         raise ValueError("count must be a positive integer")
-    if a < 0:
-        raise ValueError("a must be non-negative")
+    if a <= 0:
+        raise ValueError("observed a must be positive")
     if not 0 <= p <= 1:
         raise ValueError("p must be in [0, 1]")
     return AdaptiveObservation(timestamp, workload, a, p, count, "observation")
@@ -134,10 +131,8 @@ def _parse_diagnostic_record(
     if set(record) != DIAGNOSTIC_FIELDS:
         raise ValueError("diagnostics record does not match the exact JSONL schema")
     timestamp = _finite_number(record["timestamp"], "timestamp")
-    workload = _validate_workload(record["workload"], profile_keys)
-    if isinstance(record["block_id"], bool) or not isinstance(
-        record["block_id"], int
-    ):
+    _validate_workload(record["workload"], profile_keys)
+    if isinstance(record["block_id"], bool) or not isinstance(record["block_id"], int):
         raise ValueError("block_id must be an integer")
     if not isinstance(record["block_hash"], str) or not record["block_hash"]:
         raise ValueError("block_hash must be a non-empty string")
@@ -154,17 +149,16 @@ def _parse_diagnostic_record(
     if event_type == "eviction":
         if timestamp != eviction_timestamp:
             raise ValueError("eviction timestamp fields differ")
-        if record["reuse_timestamp"] is not None or record[
-            "reuse_delay_seconds"
-        ] is not None:
+        if (
+            record["reuse_timestamp"] is not None
+            or record["reuse_delay_seconds"] is not None
+        ):
             raise ValueError("eviction must not contain reuse values")
         return None
     if event_type != "reuse_after_eviction":
         raise ValueError(f"unsupported diagnostics event_type: {event_type!r}")
     reuse_timestamp = _finite_number(record["reuse_timestamp"], "reuse_timestamp")
-    reuse_delay = _finite_number(
-        record["reuse_delay_seconds"], "reuse_delay_seconds"
-    )
+    reuse_delay = _finite_number(record["reuse_delay_seconds"], "reuse_delay_seconds")
     if reuse_delay <= 0:
         raise ValueError("reuse_delay_seconds must be positive")
     if timestamp != reuse_timestamp:
@@ -176,11 +170,9 @@ def _parse_diagnostic_record(
         abs_tol=1e-12,
     ):
         raise ValueError("reuse_delay_seconds does not match its timestamps")
-    # Baseline profile a is an exponential reuse-rate coefficient. Diagnostics
-    # has no causal denominator for p, so p is deliberately left unchanged.
-    return AdaptiveObservation(
-        timestamp, workload, 1.0 / reuse_delay, None, 1, "diagnostics"
-    )
+    # reuse_after_eviction remains diagnostics-only. AdaKV-a is trained only
+    # from cache-resident hits captured before last_accessed is overwritten.
+    return None
 
 
 def parse_observation_records(
@@ -211,15 +203,15 @@ def parse_observation_records(
         parsed = parser(record, profile_keys)
         timestamp = _finite_number(record["timestamp"], "timestamp")
         if previous_timestamp is not None and timestamp < previous_timestamp:
-            raise ValueError(f"observation timestamps are out of order at index {index}")
+            raise ValueError(
+                f"observation timestamps are out of order at index {index}"
+            )
         previous_timestamp = timestamp
         if parsed is None:
             rejected += 1
         else:
             accepted.append(parsed)
-    return ParsedObservations(
-        tuple(accepted), len(records), rejected, schema
-    )
+    return ParsedObservations(tuple(accepted), len(records), rejected, schema)
 
 
 def load_observations(
@@ -235,28 +227,38 @@ class CausalEMAProfile:
         validate_profile(initial_profile, "initial_profile")
         self.alpha, _ = resolve_alpha(alpha=alpha)
         self._state = copy.deepcopy(initial_profile)
+        self._mean_delay = {
+            workload: (1.0 / value if value > 0 else None)
+            for workload, value in self._state["a"].items()
+        }
         self.observation_count = 0
 
     def snapshot(self) -> dict[str, dict[str, float]]:
         return {
             section: {
-                key: self._state[section][key]
-                for key in sorted(self._state[section])
+                key: self._state[section][key] for key in sorted(self._state[section])
             }
             for section in ("a", "p")
         }
 
     def update(self, observation: AdaptiveObservation) -> None:
         if observation.workload not in self._state["a"]:
-            raise ValueError("observation workload is absent from the initial profile")
+            self._state["a"][observation.workload] = 0.0
+            self._state["p"][observation.workload] = 1.0
+            self._mean_delay[observation.workload] = None
         effective_alpha = 1.0 - (1.0 - self.alpha) ** observation.count
-        for section, value in (("a", observation.a), ("p", observation.p)):
-            if value is None:
-                continue
-            previous = self._state[section][observation.workload]
-            self._state[section][observation.workload] = (
-                (1.0 - effective_alpha) * previous + effective_alpha * value
-            )
+        if observation.a is not None:
+            observed_mean_delay = 1.0 / observation.a
+            previous_mean_delay = self._mean_delay[observation.workload]
+            if previous_mean_delay is None:
+                mean_delay = observed_mean_delay
+            else:
+                mean_delay = (
+                    1.0 - effective_alpha
+                ) * previous_mean_delay + effective_alpha * observed_mean_delay
+            self._mean_delay[observation.workload] = mean_delay
+            self._state["a"][observation.workload] = 1.0 / mean_delay
+        # AdaKV-a deliberately preserves Profile A p (unknown fallback p=1).
         self.observation_count += 1
 
 

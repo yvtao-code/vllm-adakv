@@ -526,6 +526,11 @@ class EngineArgs:
     kv_sharing_fast_prefill: bool = CacheConfig.kv_sharing_fast_prefill
 
     wa_offline_param_path: Optional[str] = CacheConfig.wa_offline_param_path
+    enable_wa_adaptive_profile: bool = CacheConfig.enable_wa_adaptive_profile
+    wa_adaptive_alpha: Optional[float] = CacheConfig.wa_adaptive_alpha
+    wa_adaptive_half_life: Optional[float] = CacheConfig.wa_adaptive_half_life
+    wa_adaptive_output_dir: Optional[str] = CacheConfig.wa_adaptive_output_dir
+    wa_adaptive_checkpoints: str = CacheConfig.wa_adaptive_checkpoints
 
     def __post_init__(self):
         # support `EngineArgs(compilation_config={...})`
@@ -866,6 +871,25 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--wa-offline-param-path", **cache_kwargs["wa_offline_param_path"]
+        )
+        cache_group.add_argument(
+            "--enable-wa-adaptive-profile",
+            **cache_kwargs["enable_wa_adaptive_profile"],
+        )
+        adaptive_rate = cache_group.add_mutually_exclusive_group()
+        adaptive_rate.add_argument(
+            "--wa-adaptive-alpha", **cache_kwargs["wa_adaptive_alpha"]
+        )
+        adaptive_rate.add_argument(
+            "--wa-adaptive-half-life", **cache_kwargs["wa_adaptive_half_life"]
+        )
+        cache_group.add_argument(
+            "--wa-adaptive-output-dir",
+            **cache_kwargs["wa_adaptive_output_dir"],
+        )
+        cache_group.add_argument(
+            "--wa-adaptive-checkpoints",
+            **cache_kwargs["wa_adaptive_checkpoints"],
         )
 
         # Multimodal related configs
@@ -1323,6 +1347,11 @@ class EngineArgs:
             mamba_cache_dtype=self.mamba_cache_dtype,
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
             wa_offline_param_path=self.wa_offline_param_path,
+            enable_wa_adaptive_profile=self.enable_wa_adaptive_profile,
+            wa_adaptive_alpha=self.wa_adaptive_alpha,
+            wa_adaptive_half_life=self.wa_adaptive_half_life,
+            wa_adaptive_output_dir=self.wa_adaptive_output_dir,
+            wa_adaptive_checkpoints=self.wa_adaptive_checkpoints,
         )
 
         ray_runtime_env = None

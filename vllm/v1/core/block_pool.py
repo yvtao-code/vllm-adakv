@@ -12,6 +12,7 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
 )
 from vllm.logger import init_logger
+from vllm.v1.core.adaptive_wa_profile import AdaptiveWAProfile
 from vllm.v1.core.kv_cache_diagnostics import KVCacheDiagnostics
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -145,6 +146,7 @@ class BlockPool:
         enable_caching: bool,
         enable_kv_cache_events: bool = False,
         wa_offline_param_path: Optional[str] = None,
+        adaptive_wa_config: Optional[dict[str, Any]] = None,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
@@ -157,9 +159,27 @@ class BlockPool:
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
         # enabled).
+        self.adaptive_wa_profile: Optional[AdaptiveWAProfile] = None
+        self._wa_clock = time.time
+        if adaptive_wa_config is not None:
+            if not wa_offline_param_path:
+                raise ValueError("adaptive WA requires an initial offline profile")
+            self.adaptive_wa_profile = AdaptiveWAProfile.from_profile(
+                wa_offline_param_path,
+                alpha=adaptive_wa_config.get("alpha"),
+                half_life=adaptive_wa_config.get("half_life"),
+                output_dir=adaptive_wa_config.get("output_dir"),
+                checkpoints=adaptive_wa_config.get("checkpoints", (0,)),
+            )
+            self._wa_clock = time.monotonic
         if wa_offline_param_path:
             print("[pool] Enabling WA block queue")
-            self.free_block_queue = WAFreeQueue(self.blocks, wa_offline_param_path)
+            self.free_block_queue = WAFreeQueue(
+                self.blocks,
+                wa_offline_param_path,
+                parameter_provider=self.adaptive_wa_profile,
+                clock=self._wa_clock,
+            )
         else:
             self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 
@@ -297,6 +317,8 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
+        if self.adaptive_wa_profile is not None:
+            self.adaptive_wa_profile.register_workload(type_info or "default")
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(
             num_blocks, type_info=type_info
         )
@@ -307,11 +329,17 @@ class BlockPool:
                 self._maybe_evict_cached_block(block)
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
+                if self.adaptive_wa_profile is not None:
+                    block.last_accessed = self._wa_clock()
         else:
             for block in ret:
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
         return ret
+
+    def register_adaptive_workload(self, workload: str) -> None:
+        if self.adaptive_wa_profile is not None:
+            self.adaptive_wa_profile.register_workload(workload)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """
@@ -357,7 +385,9 @@ class BlockPool:
             )
         return True
 
-    def touch(self, blocks: tuple[list[KVCacheBlock], ...]) -> None:
+    def touch(
+        self, blocks: tuple[list[KVCacheBlock], ...]
+    ) -> list[tuple[str, float, float]]:
         """Touch a block increases its reference count by 1, and may remove
         the block from the free queue. This is used when a block is hit by
         another request with the same prefix.
@@ -365,14 +395,43 @@ class BlockPool:
         Args:
             blocks: A list of blocks to touch.
         """
+        observations: list[tuple[str, float, float]] = []
         for blocks_per_group in blocks:
             for block in blocks_per_group:
                 # ref_cnt=0 means this block is in the free list (i.e. eviction
                 # candidate), so remove it.
-                block.last_accessed = time.time()
+                current_time = self._wa_clock()
+                previous_last_accessed = block.last_accessed
+                if (
+                    self.adaptive_wa_profile is not None
+                    and previous_last_accessed > 0
+                ):
+                    observations.append(
+                        (
+                            block.type_info,
+                            current_time - previous_last_accessed,
+                            current_time,
+                        )
+                    )
+                block.last_accessed = current_time
                 if block.ref_cnt == 0 and not block.is_null:
                     self.free_block_queue.remove(block)
                 block.ref_cnt += 1
+        return observations
+
+    def commit_adaptive_reuse_observations(
+        self, observations: list[tuple[str, float, float]]
+    ) -> None:
+        if self.adaptive_wa_profile is None:
+            return
+        for workload, reuse_delay, timestamp in observations:
+            self.adaptive_wa_profile.observe_reuse(
+                workload, reuse_delay, timestamp=timestamp
+            )
+
+    def finalize_adaptive_profile(self) -> None:
+        if self.adaptive_wa_profile is not None:
+            self.adaptive_wa_profile.finalize()
 
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         """Free a list of blocks. The blocks should be ordered by their

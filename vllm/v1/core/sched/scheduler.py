@@ -61,6 +61,33 @@ class Scheduler(SchedulerInterface):
         self.is_encoder_decoder = vllm_config.model_config.is_encoder_decoder
 
         self.wa_offline_param_path = vllm_config.cache_config.wa_offline_param_path
+        adaptive_wa_config = None
+        if self.cache_config.enable_wa_adaptive_profile:
+            if not self.wa_offline_param_path:
+                raise ValueError(
+                    "--enable-wa-adaptive-profile requires --wa-offline-param-path"
+                )
+            if not self.cache_config.wa_adaptive_output_dir:
+                raise ValueError(
+                    "--enable-wa-adaptive-profile requires --wa-adaptive-output-dir"
+                )
+            checkpoints = tuple(
+                sorted(
+                    {
+                        int(item.strip())
+                        for item in self.cache_config.wa_adaptive_checkpoints.split(",")
+                        if item.strip()
+                    }
+                )
+            )
+            if any(item < 0 for item in checkpoints):
+                raise ValueError("WA adaptive checkpoints must be non-negative")
+            adaptive_wa_config = {
+                "alpha": self.cache_config.wa_adaptive_alpha,
+                "half_life": self.cache_config.wa_adaptive_half_life,
+                "output_dir": self.cache_config.wa_adaptive_output_dir,
+                "checkpoints": checkpoints,
+            }
 
         # include_finished_set controls whether a separate set of finished
         # request ids should be included in the EngineCoreOutputs returned
@@ -177,6 +204,7 @@ class Scheduler(SchedulerInterface):
             enable_kv_cache_events=self.enable_kv_cache_events,
             dcp_world_size=self.dcp_world_size,
             wa_offline_param_path=self.wa_offline_param_path,
+            adaptive_wa_config=adaptive_wa_config,
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
 
@@ -1281,6 +1309,7 @@ class Scheduler(SchedulerInterface):
         return spec_decoding_stats
 
     def shutdown(self) -> None:
+        self.kv_cache_manager.finalize_adaptive_profile()
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:

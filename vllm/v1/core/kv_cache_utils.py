@@ -500,27 +500,38 @@ class WAFreeQueue(FreeKVCacheBlockQueue):
     """
 
     def __init__(
-        self, blocks: list[KVCacheBlock], wa_offline_param_path: Optional[str]
+        self,
+        blocks: list[KVCacheBlock],
+        wa_offline_param_path: Optional[str],
+        parameter_provider: Optional[Any] = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self.num_free_blocks = len(blocks)
-        try:
-            if wa_offline_param_path is None:
-                raise FileNotFoundError
-            with open(wa_offline_param_path) as file:
-                self.offline_params = json.load(file)
-        except FileNotFoundError:
-            if wa_offline_param_path == "TEST":  # only for test
-                print(
-                    "[WABlockQueue] Use empty offline_params, note that "
-                    "this should be called when testing"
-                )
-                self.offline_params = {"a": {}, "p": {}}
-            else:
-                print(
-                    f"[WABlockQueue]offline param file {wa_offline_param_path} "
-                    "not found. Please generate it by profiler"
-                )
+        self.parameter_provider = parameter_provider
+        if parameter_provider is not None:
+            # Adaptive mode reads live parameters exclusively from the provider;
+            # do not keep a second, stale JSON-derived parameter dictionary.
+            self.offline_params = {"a": {}, "p": {}}
+        else:
+            try:
+                if wa_offline_param_path is None:
+                    raise FileNotFoundError
+                with open(wa_offline_param_path) as file:
+                    self.offline_params = json.load(file)
+            except FileNotFoundError:
+                if wa_offline_param_path == "TEST":  # only for test
+                    print(
+                        "[WABlockQueue] Use empty offline_params, note that "
+                        "this should be called when testing"
+                    )
+                    self.offline_params = {"a": {}, "p": {}}
+                else:
+                    print(
+                        f"[WABlockQueue]offline param file {wa_offline_param_path} "
+                        "not found. Please generate it by profiler"
+                    )
         self.life_range = 5
+        self._clock = clock
 
         print(
             f"[WABlockQueue] initialize with {wa_offline_param_path=}"
@@ -545,7 +556,9 @@ class WAFreeQueue(FreeKVCacheBlockQueue):
         ]
 
     def _get_priority(self, workload, cur_time, last_accessed, time_range):
-        if (
+        if self.parameter_provider is not None:
+            a, p = self.parameter_provider.get_parameters(workload)
+        elif (
             workload not in self.offline_params["a"]
             or workload not in self.offline_params["p"]
         ):
@@ -566,7 +579,7 @@ class WAFreeQueue(FreeKVCacheBlockQueue):
         """
         selected_block = None
         min_prioirty = 1e9
-        cur_time = time.time()
+        cur_time = self._clock()
         for workload, (list_head, _) in self.workload_to_head_tail.items():
             # if empty in list head, just skip it
             if list_head is None:

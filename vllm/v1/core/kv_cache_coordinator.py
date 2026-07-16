@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import Any, Optional
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
@@ -28,6 +28,7 @@ class KVCacheCoordinator(ABC):
         enable_kv_cache_events: bool,
         dcp_world_size: int,
         wa_offline_param_path: Optional[str],
+        adaptive_wa_config: Optional[dict[str, Any]] = None,
     ):
         self.kv_cache_config = kv_cache_config
         self.max_model_len = max_model_len
@@ -38,6 +39,7 @@ class KVCacheCoordinator(ABC):
             enable_caching,
             enable_kv_cache_events,
             wa_offline_param_path,
+            adaptive_wa_config,
         )
 
         # Needs special handling for find_longest_cache_hit if eagle is enabled
@@ -221,6 +223,7 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         enable_kv_cache_events: bool,
         dcp_world_size: int,
         wa_offline_param_path: Optional[str],
+        adaptive_wa_config: Optional[dict[str, Any]] = None,
     ):
         super().__init__(
             kv_cache_config,
@@ -230,6 +233,7 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
             enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             wa_offline_param_path=wa_offline_param_path,
+            adaptive_wa_config=adaptive_wa_config,
         )
         self.num_single_type_manager = len(self.single_type_managers)
 
@@ -263,6 +267,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         enable_kv_cache_events: bool,
         dcp_world_size: int,
         wa_offline_param_path: Optional[str],
+        adaptive_wa_config: Optional[dict[str, Any]] = None,
     ):
         super().__init__(
             kv_cache_config,
@@ -272,6 +277,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             wa_offline_param_path=wa_offline_param_path,
+            adaptive_wa_config=adaptive_wa_config,
         )
         self.kv_cache_spec = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec
         self.block_size = self.kv_cache_spec.block_size
@@ -317,6 +323,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         enable_kv_cache_events: bool,
         dcp_world_size: int,
         wa_offline_param_path: Optional[str],
+        adaptive_wa_config: Optional[dict[str, Any]] = None,
     ):
         super().__init__(
             kv_cache_config,
@@ -326,6 +333,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             wa_offline_param_path=wa_offline_param_path,
+            adaptive_wa_config=adaptive_wa_config,
         )
         assert dcp_world_size == 1, "DCP not support hybrid attn now."
         self.verify_and_split_kv_cache_groups()
@@ -469,6 +477,7 @@ def get_kv_cache_coordinator(
     enable_kv_cache_events: bool,
     dcp_world_size: int,
     wa_offline_param_path: Optional[str],
+    adaptive_wa_config: Optional[dict[str, Any]] = None,
 ) -> KVCacheCoordinator:
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
@@ -478,6 +487,7 @@ def get_kv_cache_coordinator(
             enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             wa_offline_param_path=None,
+            adaptive_wa_config=None,
         )
     if len(kv_cache_config.kv_cache_groups) == 1:
         return UnitaryKVCacheCoordinator(
@@ -488,6 +498,7 @@ def get_kv_cache_coordinator(
             enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             wa_offline_param_path=wa_offline_param_path,
+            adaptive_wa_config=adaptive_wa_config,
         )
     return HybridKVCacheCoordinator(
         kv_cache_config,
@@ -497,4 +508,5 @@ def get_kv_cache_coordinator(
         enable_kv_cache_events,
         dcp_world_size=dcp_world_size,
         wa_offline_param_path=wa_offline_param_path,
+        adaptive_wa_config=adaptive_wa_config,
     )
