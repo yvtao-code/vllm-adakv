@@ -63,6 +63,8 @@ class Scheduler(SchedulerInterface):
         self.wa_offline_param_path = vllm_config.cache_config.wa_offline_param_path
         adaptive_wa_config = None
         if self.cache_config.enable_wa_adaptive_profile:
+            if self.cache_config.block_size != 128:
+                raise ValueError("adaptive WA requires runtime block_size=128")
             if not self.wa_offline_param_path:
                 raise ValueError(
                     "--enable-wa-adaptive-profile requires --wa-offline-param-path"
@@ -83,10 +85,18 @@ class Scheduler(SchedulerInterface):
             if any(item < 0 for item in checkpoints):
                 raise ValueError("WA adaptive checkpoints must be non-negative")
             adaptive_wa_config = {
-                "alpha": self.cache_config.wa_adaptive_alpha,
-                "half_life": self.cache_config.wa_adaptive_half_life,
+                "mode": self.cache_config.wa_adaptive_mode,
+                "alpha_a": self.cache_config.wa_adaptive_a_alpha,
+                "half_life_a": self.cache_config.wa_adaptive_a_half_life,
+                "alpha_p": self.cache_config.wa_adaptive_p_alpha,
+                "half_life_p": self.cache_config.wa_adaptive_p_half_life,
+                "p_prior_strength": (self.cache_config.wa_adaptive_p_prior_strength),
                 "output_dir": self.cache_config.wa_adaptive_output_dir,
                 "checkpoints": checkpoints,
+                "overwrite": self.cache_config.wa_adaptive_overwrite,
+                "source_trace_sha256": (
+                    self.cache_config.wa_adaptive_source_trace_sha256
+                ),
             }
 
         # include_finished_set controls whether a separate set of finished
@@ -1314,6 +1324,9 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.shutdown()
         if self.connector is not None:
             self.connector.shutdown()
+
+    def mark_adaptive_profile_incomplete(self, error: str) -> None:
+        self.kv_cache_manager.mark_adaptive_profile_incomplete(error)
 
     ########################################################################
     # KV Connector Related Methods

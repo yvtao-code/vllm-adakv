@@ -527,10 +527,18 @@ class EngineArgs:
 
     wa_offline_param_path: Optional[str] = CacheConfig.wa_offline_param_path
     enable_wa_adaptive_profile: bool = CacheConfig.enable_wa_adaptive_profile
-    wa_adaptive_alpha: Optional[float] = CacheConfig.wa_adaptive_alpha
-    wa_adaptive_half_life: Optional[float] = CacheConfig.wa_adaptive_half_life
+    wa_adaptive_mode: Literal["a", "ap"] = CacheConfig.wa_adaptive_mode
+    wa_adaptive_a_alpha: Optional[float] = CacheConfig.wa_adaptive_a_alpha
+    wa_adaptive_a_half_life: Optional[float] = CacheConfig.wa_adaptive_a_half_life
+    wa_adaptive_p_alpha: Optional[float] = CacheConfig.wa_adaptive_p_alpha
+    wa_adaptive_p_half_life: Optional[float] = CacheConfig.wa_adaptive_p_half_life
+    wa_adaptive_p_prior_strength: float = CacheConfig.wa_adaptive_p_prior_strength
     wa_adaptive_output_dir: Optional[str] = CacheConfig.wa_adaptive_output_dir
     wa_adaptive_checkpoints: str = CacheConfig.wa_adaptive_checkpoints
+    wa_adaptive_overwrite: bool = CacheConfig.wa_adaptive_overwrite
+    wa_adaptive_source_trace_sha256: Optional[str] = (
+        CacheConfig.wa_adaptive_source_trace_sha256
+    )
 
     def __post_init__(self):
         # support `EngineArgs(compilation_config={...})`
@@ -876,12 +884,28 @@ class EngineArgs:
             "--enable-wa-adaptive-profile",
             **cache_kwargs["enable_wa_adaptive_profile"],
         )
-        adaptive_rate = cache_group.add_mutually_exclusive_group()
-        adaptive_rate.add_argument(
-            "--wa-adaptive-alpha", **cache_kwargs["wa_adaptive_alpha"]
+        cache_group.add_argument(
+            "--wa-adaptive-mode", **cache_kwargs["wa_adaptive_mode"]
         )
-        adaptive_rate.add_argument(
-            "--wa-adaptive-half-life", **cache_kwargs["wa_adaptive_half_life"]
+        adaptive_a_rate = cache_group.add_mutually_exclusive_group()
+        adaptive_a_rate.add_argument(
+            "--wa-adaptive-a-alpha", **cache_kwargs["wa_adaptive_a_alpha"]
+        )
+        adaptive_a_rate.add_argument(
+            "--wa-adaptive-a-half-life",
+            **cache_kwargs["wa_adaptive_a_half_life"],
+        )
+        adaptive_p_rate = cache_group.add_mutually_exclusive_group()
+        adaptive_p_rate.add_argument(
+            "--wa-adaptive-p-alpha", **cache_kwargs["wa_adaptive_p_alpha"]
+        )
+        adaptive_p_rate.add_argument(
+            "--wa-adaptive-p-half-life",
+            **cache_kwargs["wa_adaptive_p_half_life"],
+        )
+        cache_group.add_argument(
+            "--wa-adaptive-p-prior-strength",
+            **cache_kwargs["wa_adaptive_p_prior_strength"],
         )
         cache_group.add_argument(
             "--wa-adaptive-output-dir",
@@ -890,6 +914,14 @@ class EngineArgs:
         cache_group.add_argument(
             "--wa-adaptive-checkpoints",
             **cache_kwargs["wa_adaptive_checkpoints"],
+        )
+        cache_group.add_argument(
+            "--wa-adaptive-overwrite",
+            **cache_kwargs["wa_adaptive_overwrite"],
+        )
+        cache_group.add_argument(
+            "--wa-adaptive-source-trace-sha256",
+            **cache_kwargs["wa_adaptive_source_trace_sha256"],
         )
 
         # Multimodal related configs
@@ -1348,10 +1380,16 @@ class EngineArgs:
             mamba_ssm_cache_dtype=self.mamba_ssm_cache_dtype,
             wa_offline_param_path=self.wa_offline_param_path,
             enable_wa_adaptive_profile=self.enable_wa_adaptive_profile,
-            wa_adaptive_alpha=self.wa_adaptive_alpha,
-            wa_adaptive_half_life=self.wa_adaptive_half_life,
+            wa_adaptive_mode=self.wa_adaptive_mode,
+            wa_adaptive_a_alpha=self.wa_adaptive_a_alpha,
+            wa_adaptive_a_half_life=self.wa_adaptive_a_half_life,
+            wa_adaptive_p_alpha=self.wa_adaptive_p_alpha,
+            wa_adaptive_p_half_life=self.wa_adaptive_p_half_life,
+            wa_adaptive_p_prior_strength=self.wa_adaptive_p_prior_strength,
             wa_adaptive_output_dir=self.wa_adaptive_output_dir,
             wa_adaptive_checkpoints=self.wa_adaptive_checkpoints,
+            wa_adaptive_overwrite=self.wa_adaptive_overwrite,
+            wa_adaptive_source_trace_sha256=(self.wa_adaptive_source_trace_sha256),
         )
 
         ray_runtime_env = None

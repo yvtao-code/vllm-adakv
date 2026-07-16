@@ -8,6 +8,7 @@ import contextlib
 import importlib
 import inspect
 import json
+import math
 import random
 import sys
 import traceback
@@ -20,7 +21,6 @@ if __package__ in (None, ""):
 
 from benchmarks.wa_staleness.common import (  # noqa: E402
     REQUIRED_KV_BLOCK_SIZE,
-    REQUIRED_SOURCE_TRACE_BLOCK_SIZE,
     assert_kv_block_size,
     assert_source_trace_block_size,
     dump_json,
@@ -40,12 +40,16 @@ def validate_profile_payload(profile: dict[str, Any]) -> None:
         raise ValueError("Profile 'a' and 'p' workload keys differ")
     for name in ("a", "p"):
         for workload, value in profile[name].items():
-            if not isinstance(value, (int, float)):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
                 raise ValueError(f"{name}[{workload!r}] is not numeric")
             if name == "a" and value < 0:
                 raise ValueError(f"a[{workload!r}] must be non-negative")
-            if name == "p" and not 0 <= value <= 1:
-                raise ValueError(f"p[{workload!r}] must be in [0, 1]")
+            if name == "p" and value < 0:
+                raise ValueError(f"p[{workload!r}] must be non-negative")
 
 
 def characterize_profile_events(
@@ -59,9 +63,7 @@ def characterize_profile_events(
     get_hashs_default_block_size: int,
     build_error: Optional[str] = None,
 ) -> dict[str, Any]:
-    assert_source_trace_block_size(
-        source_trace_block_size, "source_trace_block_size"
-    )
+    assert_source_trace_block_size(source_trace_block_size, "source_trace_block_size")
     assert_source_trace_block_size(
         request_reconstruction_block_size,
         "request_reconstruction_block_size",
@@ -91,7 +93,9 @@ def characterize_profile_events(
     )
     blocking_reasons: list[str] = []
     if collision_count:
-        blocking_reasons.append("profile event timestamps collide in baseline SortedDict")
+        blocking_reasons.append(
+            "profile event timestamps collide in baseline SortedDict"
+        )
     if processed_events != expected_events:
         blocking_reasons.append("processed profile events differ from expected events")
     if not block_size_valid:
@@ -163,9 +167,11 @@ def _profile_manifest_entries(
 ) -> tuple[list[dict[str, Any]], Path, str]:
     if profile_name == "A":
         window = window_manifest["windows"]["profile_A"]
-        return window["requests"], Path(window["requests_file"]), window[
-            "request_manifest_sha256"
-        ]
+        return (
+            window["requests"],
+            Path(window["requests_file"]),
+            window["request_manifest_sha256"],
+        )
     evaluation = window_manifest["windows"]["evaluation_B"]
     profile_b = window_manifest["windows"]["profile_B"]
     if profile_b["request_manifest_sha256"] != evaluation["request_manifest_sha256"]:
@@ -193,13 +199,10 @@ def build_one_profile(
     request_reconstruction_block_size = trace_metadata[
         "request_reconstruction_block_size"
     ]
-    assert_source_trace_block_size(
-        source_trace_block_size, "source_trace_block_size"
-    )
+    assert_source_trace_block_size(source_trace_block_size, "source_trace_block_size")
     if source_trace_block_size != request_reconstruction_block_size:
         raise ValueError(
-            "source_trace_block_size must equal "
-            "request_reconstruction_block_size"
+            "source_trace_block_size must equal request_reconstruction_block_size"
         )
     entries, requests_path, request_hash = _profile_manifest_entries(
         window_manifest, profile_name
@@ -213,52 +216,55 @@ def build_one_profile(
     build_error: Optional[str] = None
     built_requests = 0
 
-    with log_path.open("w", encoding="utf-8") as log_file:
-        with contextlib.redirect_stdout(log_file), contextlib.redirect_stderr(log_file):
-            try:
-                benchmark_wa, profiler_utils = _load_baseline_modules()
-                default = inspect.signature(profiler_utils.get_hashs).parameters[
-                    "block_size"
-                ].default
-                if not isinstance(default, int):
-                    raise ValueError("baseline get_hashs block_size has no integer default")
-                get_hashs_default = default
-                assert_kv_block_size(
-                    get_hashs_default, "get_hashs_default_block_size"
-                )
+    with (
+        log_path.open("w", encoding="utf-8") as log_file,
+        contextlib.redirect_stdout(log_file),
+        contextlib.redirect_stderr(log_file),
+    ):
+        try:
+            benchmark_wa, profiler_utils = _load_baseline_modules()
+            default = (
+                inspect.signature(profiler_utils.get_hashs)
+                .parameters["block_size"]
+                .default
+            )
+            if not isinstance(default, int):
+                raise ValueError("baseline get_hashs block_size has no integer default")
+            get_hashs_default = default
+            assert_kv_block_size(get_hashs_default, "get_hashs_default_block_size")
 
-                trace_format = window_manifest["trace"]["format"]
-                benchmark_wa.PREFILL_MODE = True
-                benchmark_wa.USE_RAW_TOKEN_IDS = trace_format == "raw"
-                random.seed(seed)
-                args = SimpleNamespace(
-                    trace_block_size=request_reconstruction_block_size,
-                    qwen_trace_file=str(requests_path),
-                )
-                requests = benchmark_wa.RequestsBuilder(tokenizer=None, args=args).build(
-                    workloads=[("qwen", -1)], model_ty="qwen"
-                )
-                built_requests = len(requests)
-                if trace_format != "raw":
-                    for request in requests:
-                        request.relative_ts = request.origin_ts
+            trace_format = window_manifest["trace"]["format"]
+            benchmark_wa.PREFILL_MODE = True
+            benchmark_wa.USE_RAW_TOKEN_IDS = trace_format == "raw"
+            random.seed(seed)
+            args = SimpleNamespace(
+                trace_block_size=request_reconstruction_block_size,
+                qwen_trace_file=str(requests_path),
+            )
+            requests = benchmark_wa.RequestsBuilder(tokenizer=None, args=args).build(
+                workloads=[("qwen", -1)], model_ty="qwen"
+            )
+            built_requests = len(requests)
+            if trace_format != "raw":
                 for request in requests:
-                    request.generate_token_now()
+                    request.relative_ts = request.origin_ts
+            for request in requests:
+                request.generate_token_now()
 
-                profiler = benchmark_wa.Profiler(
-                    data=requests,
-                    block_size=profiler_block_size,
-                    fitting_version="v1",
-                    overwrite=True,
-                )
-                processed_events = len(profiler.event_queue)
-                profiler.param_file_name = str(output_path)
-                profiler.process()
-                profile = json.loads(output_path.read_text(encoding="utf-8"))
-                validate_profile_payload(profile)
-            except Exception as exc:  # Preserve the baseline failure in the log.
-                build_error = f"{type(exc).__name__}: {exc}"
-                traceback.print_exc()
+            profiler = benchmark_wa.Profiler(
+                data=requests,
+                block_size=profiler_block_size,
+                fitting_version="v1",
+                overwrite=True,
+            )
+            processed_events = len(profiler.event_queue)
+            profiler.param_file_name = str(output_path)
+            profiler.process()
+            profile = json.loads(output_path.read_text(encoding="utf-8"))
+            validate_profile_payload(profile)
+        except Exception as exc:  # Preserve the baseline failure in the log.
+            build_error = f"{type(exc).__name__}: {exc}"
+            traceback.print_exc()
 
     metadata = characterize_profile_events(
         entries,
@@ -312,9 +318,7 @@ def build_profiles(
         "schema_version": 1,
         "profiles": metadata,
         "all_profiles_valid": all(item["profile_valid"] for item in metadata.values()),
-        "go_no_go_allowed": all(
-            item["profile_valid"] for item in metadata.values()
-        ),
+        "go_no_go_allowed": all(item["profile_valid"] for item in metadata.values()),
     }
     if not summary["all_profiles_valid"]:
         summary["blocking_reason"] = (

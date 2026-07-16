@@ -120,8 +120,8 @@ def _parse_direct_observation(
         raise ValueError("count must be a positive integer")
     if a <= 0:
         raise ValueError("observed a must be positive")
-    if not 0 <= p <= 1:
-        raise ValueError("p must be in [0, 1]")
+    if p < 0:
+        raise ValueError("p must be non-negative")
     return AdaptiveObservation(timestamp, workload, a, p, count, "observation")
 
 

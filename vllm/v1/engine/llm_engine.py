@@ -331,6 +331,16 @@ class LLMEngine:
     def reset_prefix_cache(self, device: Optional[Device] = None):
         self.engine_core.reset_prefix_cache()
 
+    def shutdown(self) -> None:
+        """Explicitly finalize scheduler state and stop the engine core."""
+        self.engine_core.shutdown()
+
+    def mark_adaptive_profile_incomplete(self, error: BaseException) -> None:
+        """Mark adaptive output invalid before shutting down a failed run."""
+        self.engine_core.mark_adaptive_profile_incomplete(
+            f"{type(error).__name__}: {error}"
+        )
+
     def sleep(self, level: int = 1):
         self.engine_core.sleep(level)
 

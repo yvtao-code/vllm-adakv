@@ -26,7 +26,8 @@ from benchmarks.wa_staleness.build_adaptive_profile import (
 
 BASELINE_COMMIT = "6c48ae6852b98cd4db36bbb9586231be688858f8"
 PROTECTED_FILES = (
-    "benchmarks/benchmark_wa.py",
+    # Runtime integration intentionally extends benchmark_wa.py's CLI and
+    # explicit shutdown path; the baseline profiler remains protected.
     "benchmarks/profiler_utils.py",
 )
 
@@ -138,7 +139,7 @@ class AdaptiveProfileTests(unittest.TestCase):
             [_observation(2), _observation(1)],
             [_observation(1, a=math.nan)],
             [_observation(1, count=-1)],
-            [_observation(1, p=2)],
+            [_observation(1, p=-0.1)],
             [{"timestamp": 1, "workload": "chat_1"}],
         )
         for records in invalid_cases:

@@ -43,9 +43,7 @@ class ProfileCharacterizationTests(unittest.TestCase):
         self.assertEqual(semantics["profile_kv_block_tokens"], 128)
         self.assertFalse(semantics["trace_hash_ids_reinterpreted"])
         self.assertTrue(result["profile_valid"])
-        self.assertFalse(
-            result["profile_ttft_semantics"]["semantics_consistent"]
-        )
+        self.assertFalse(result["profile_ttft_semantics"]["semantics_consistent"])
 
     def test_timestamp_collision_invalidates_profile(self):
         # Request 1 arrives exactly when request 0's baseline +2000 prefill event
@@ -93,8 +91,11 @@ class ProfileCharacterizationTests(unittest.TestCase):
 
     def test_profile_payload_validation(self):
         validate_profile_payload({"a": {"chat_1": 0.5}, "p": {"chat_1": 0.25}})
+        validate_profile_payload({"a": {"chat_1": 0.5}, "p": {"chat_1": 2.0}})
         with self.assertRaisesRegex(ValueError, "workload keys differ"):
             validate_profile_payload({"a": {"chat_1": 0.5}, "p": {}})
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            validate_profile_payload({"a": {"chat_1": 0.5}, "p": {"chat_1": -1}})
 
 
 if __name__ == "__main__":

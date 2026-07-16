@@ -134,17 +134,35 @@ class CacheConfig:
     enable_wa_adaptive_profile: bool = False
     """Enable causal runtime adaptation of the WA profile."""
 
-    wa_adaptive_alpha: Optional[float] = None
-    """Per-observation EMA rate for runtime WA adaptation."""
+    wa_adaptive_mode: Literal["a", "ap"] = "a"
+    """AdaKV-a (a only) or full AdaKV (a and p)."""
 
-    wa_adaptive_half_life: Optional[float] = None
-    """EMA half-life in accepted cache-resident reuse observations."""
+    wa_adaptive_a_alpha: Optional[float] = None
+    """EMA rate for accepted cache-resident reuse observations."""
+
+    wa_adaptive_a_half_life: Optional[float] = None
+    """a half-life in accepted cache-resident reuse observations."""
+
+    wa_adaptive_p_alpha: Optional[float] = None
+    """EMA decay rate for committed request steps."""
+
+    wa_adaptive_p_half_life: Optional[float] = None
+    """p half-life in committed request steps."""
+
+    wa_adaptive_p_prior_strength: float = 32.0
+    """Initial p pseudo-request mass (kappa)."""
 
     wa_adaptive_output_dir: Optional[str] = None
     """Directory for the final adaptive profile and checkpoints."""
 
     wa_adaptive_checkpoints: str = "0"
-    """Comma-separated accepted-observation checkpoint counts."""
+    """Comma-separated committed-request checkpoint counts."""
+
+    wa_adaptive_overwrite: bool = False
+    """Replace only known AdaKV files in a non-empty output directory."""
+
+    wa_adaptive_source_trace_sha256: Optional[str] = None
+    """Optional source trace digest recorded in the adaptive manifest."""
 
     def compute_hash(self) -> str:
         """

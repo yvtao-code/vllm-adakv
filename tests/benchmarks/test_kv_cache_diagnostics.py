@@ -45,7 +45,7 @@ def _load_block_pool_module():
             self.block_hash = None
 
     class Queue:
-        def __init__(self, blocks, *_args):
+        def __init__(self, blocks, *_args, **_kwargs):
             self.blocks = list(blocks)
             self.num_free_blocks = len(self.blocks)
 
@@ -103,10 +103,12 @@ def _load_block_pool_module():
     cache_utils.WAFreeQueue = Queue
     cache_utils.KVCacheBlock = Block
     cache_utils.get_block_hash = lambda value: value[:-4]
-    cache_utils.make_block_hash_with_group_id = (
-        lambda value, group: value + group.to_bytes(4, "big")
+    cache_utils.make_block_hash_with_group_id = lambda value, group: (
+        value + group.to_bytes(4, "big")
     )
     cache_utils.maybe_convert_block_hash = lambda value: value
+    adaptive_profile = types.ModuleType("vllm.v1.core.adaptive_wa_profile")
+    adaptive_profile.AdaptiveWAProfile = object
     request = types.ModuleType("vllm.v1.request")
     request.Request = object
     stubs.update(
@@ -115,6 +117,7 @@ def _load_block_pool_module():
             "vllm.logger": logger,
             "vllm.v1.core.kv_cache_utils": cache_utils,
             "vllm.v1.core.kv_cache_diagnostics": diagnostics_module,
+            "vllm.v1.core.adaptive_wa_profile": adaptive_profile,
             "vllm.v1.request": request,
         }
     )
@@ -152,9 +155,7 @@ def _actual_victims(*, enabled: bool, path: Path, wa: bool) -> list[int]:
             block.block_hash = block_hash
             block.type_info = "chat"
             pool.cached_block_hash_to_block.insert(block_hash, block)
-        return [
-            block.block_id for block in pool.get_new_blocks(2, type_info="chat")
-        ]
+        return [block.block_id for block in pool.get_new_blocks(2, type_info="chat")]
 
 
 class KVCacheDiagnosticsTests(unittest.TestCase):
@@ -164,9 +165,7 @@ class KVCacheDiagnosticsTests(unittest.TestCase):
             self.assertEqual(
                 _actual_victims(enabled=False, path=path, wa=False), [1, 2]
             )
-            self.assertEqual(
-                _actual_victims(enabled=False, path=path, wa=True), [1, 2]
-            )
+            self.assertEqual(_actual_victims(enabled=False, path=path, wa=True), [1, 2])
             self.assertFalse(path.exists())
 
     def test_enabled_does_not_change_selected_victim_order(self):
@@ -185,9 +184,7 @@ class KVCacheDiagnosticsTests(unittest.TestCase):
                 json.loads(line)
                 for line in wa_path.read_text(encoding="utf-8").splitlines()
             ]
-            self.assertEqual(
-                [event["block_id"] for event in lru_events], [1, 2]
-            )
+            self.assertEqual([event["block_id"] for event in lru_events], [1, 2])
             self.assertEqual([event["block_id"] for event in wa_events], [1, 2])
 
     def test_jsonl_schema_is_exact(self):

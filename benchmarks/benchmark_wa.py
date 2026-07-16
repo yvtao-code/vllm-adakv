@@ -44,13 +44,14 @@ import json
 import math
 import os
 import random
+import sys
 import threading
 import time
-import traceback
 from collections import defaultdict, deque
 from copy import deepcopy
 from datetime import datetime
 from itertools import combinations
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -79,6 +80,40 @@ PrefixHash = int
 HYPERPARAMETERS_FILE = f"params-{datetime.now().strftime(r'%m%d-%H%M%S')}.json"
 PREFILL_MODE = False
 USE_RAW_TOKEN_IDS = False
+
+
+def _write_adaptive_failure(args, error: BaseException) -> None:
+    """Publish an atomic incomplete marker even if the engine core died."""
+    if not args.enable_wa_adaptive_profile or not args.wa_adaptive_output_dir:
+        return
+    output_dir = Path(args.wa_adaptive_output_dir)
+    if (
+        output_dir.is_dir()
+        and any(output_dir.iterdir())
+        and not args.wa_adaptive_overwrite
+    ):
+        return
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / "validity.json"
+    temporary = output_dir / ".validity.json.tmp"
+    payload = {
+        "valid": False,
+        "status": "incomplete",
+        "causal": True,
+        "profile_B_loaded": False,
+        "oracle_profile_loaded": False,
+        "blocking_reasons": [f"{type(error).__name__}: {error}"],
+    }
+    with temporary.open("w", encoding="utf-8", newline="\n") as file:
+        json.dump(payload, file, indent=2, sort_keys=True)
+        file.write("\n")
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(temporary, path)
+    # A failed run must never retain a success-looking final manifest.
+    manifest = output_dir / "manifest.json"
+    if manifest.is_file():
+        manifest.unlink()
 
 
 class Request:
@@ -808,7 +843,11 @@ def run_vllm(requests: list[Request], args) -> float:
     t1 = time.perf_counter()
 
     engine_args = EngineArgs.from_cli_args(args)
-    llm = LLMEngine.from_engine_args(engine_args)
+    try:
+        llm = LLMEngine.from_engine_args(engine_args)
+    except BaseException as error:
+        _write_adaptive_failure(args, error)
+        raise
 
     t2 = time.perf_counter()
     color_print(f"[benchmark-cache] run vllm. build llm engine time: {t2 - t1} s")
@@ -830,6 +869,7 @@ def run_vllm(requests: list[Request], args) -> float:
 
     # request_issuer.add_all()
     start = time.perf_counter()
+    run_failure: Optional[BaseException] = None
     try:
         while llm.has_unfinished_requests() or (
             pbar.n < pbar.total and not request_issuer.empty()
@@ -881,12 +921,43 @@ def run_vllm(requests: list[Request], args) -> float:
 
             if step_outputs is None:  # sleep to stop busy-waiting
                 time.sleep(0.01)
-    except Exception:
-        traceback.print_exc()
+        unfinished_ids = [request.id for request in requests if request.output is None]
+        if unfinished_ids:
+            raise RuntimeError(
+                "benchmark ended without finished output for request IDs: "
+                f"{unfinished_ids}"
+            )
+    except BaseException as error:
+        run_failure = error
+        try:
+            llm.mark_adaptive_profile_incomplete(error)
+        except Exception as mark_error:
+            print(
+                "failed to mark adaptive output incomplete: "
+                f"{type(mark_error).__name__}: {mark_error}",
+                file=sys.stderr,
+            )
+        raise
     finally:
         request_issuer.stop()
         request_issuer.join()
         pbar.close()
+        shutdown_failure: Optional[BaseException] = None
+        try:
+            llm.shutdown()
+        except BaseException as error:
+            shutdown_failure = error
+        failure = run_failure or shutdown_failure
+        if failure is not None:
+            _write_adaptive_failure(args, failure)
+        if run_failure is None and shutdown_failure is not None:
+            raise shutdown_failure
+        if run_failure is not None and shutdown_failure is not None:
+            print(
+                "engine shutdown also failed: "
+                f"{type(shutdown_failure).__name__}: {shutdown_failure}",
+                file=sys.stderr,
+            )
     end = time.perf_counter()
     color_print(f"[benchmark-cache] run vllm.all steps time: {end - start} s")
 
@@ -1253,6 +1324,40 @@ if __name__ == "__main__":
             parser.error(
                 "--wa-offline-param-path is only allowed when --enable-wa-policy"
             )
+        if args.enable_wa_adaptive_profile and not args.enable_wa_policy:
+            parser.error("--enable-wa-adaptive-profile requires --enable-wa-policy")
+        if args.enable_wa_adaptive_profile and not args.wa_offline_param_path:
+            parser.error(
+                "--enable-wa-adaptive-profile requires --wa-offline-param-path"
+            )
+        if args.enable_wa_adaptive_profile and not args.wa_adaptive_output_dir:
+            parser.error(
+                "--enable-wa-adaptive-profile requires --wa-adaptive-output-dir"
+            )
+        if args.enable_wa_adaptive_profile and args.trace_block_size != 16:
+            parser.error("AdaKV requires --trace-block-size 16")
+        if args.enable_wa_adaptive_profile and args.block_size != 128:
+            parser.error("AdaKV requires --block-size 128")
+        if args.enable_wa_adaptive_profile and (
+            args.wa_adaptive_a_alpha is None and args.wa_adaptive_a_half_life is None
+        ):
+            parser.error("adaptive mode requires an a alpha or half-life")
+        if (
+            args.enable_wa_adaptive_profile
+            and args.wa_adaptive_mode == "ap"
+            and args.wa_adaptive_p_alpha is None
+            and args.wa_adaptive_p_half_life is None
+        ):
+            parser.error("adaptive mode ap requires a p alpha or half-life")
+        if (
+            args.enable_wa_adaptive_profile
+            and args.wa_adaptive_mode == "a"
+            and (
+                args.wa_adaptive_p_alpha is not None
+                or args.wa_adaptive_p_half_life is not None
+            )
+        ):
+            parser.error("adaptive mode a does not accept a p update rate")
 
     validate_args(args, parser)
 

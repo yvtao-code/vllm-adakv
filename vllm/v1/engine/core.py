@@ -413,6 +413,10 @@ class EngineCore:
     def reset_prefix_cache(self):
         self.scheduler.reset_prefix_cache()
 
+    def mark_adaptive_profile_incomplete(self, error: str) -> None:
+        """Prevent a failed adaptive run from publishing complete outputs."""
+        self.scheduler.mark_adaptive_profile_incomplete(error)
+
     def sleep(self, level: int = 1):
         self.model_executor.sleep(level)
 

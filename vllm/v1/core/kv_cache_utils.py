@@ -199,6 +199,9 @@ class KVCacheBlock:
     _type_info: str = "default"
     # Last accesseed timestamp
     last_accessed: float = 0
+    # Request that most recently created or cache-hit this logical block.
+    # This is request-local dedup metadata, never an adaptive profile key.
+    last_accessed_request_id: Optional[str] = None
 
     def incr_ref(self):
         self.ref_cnt += 1

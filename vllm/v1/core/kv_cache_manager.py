@@ -252,9 +252,11 @@ class KVCacheManager:
         if num_new_tokens == 0:
             raise ValueError("num_new_tokens must be greater than 0")
 
-        # Registration has no observations and uses the official WA fallback,
-        # so an unseen request workload is available before victim selection.
-        self.block_pool.register_adaptive_workload(request.type_info or "default")
+        # Opening a request-local transaction registers unknown workload state
+        # but exposes no observation before this request's victim selection.
+        self.block_pool.begin_adaptive_request(
+            request.request_id, request.type_info or "default"
+        )
 
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
@@ -293,9 +295,10 @@ class KVCacheManager:
             return None
 
         # Touch the computed blocks to make sure they won't be evicted.
-        reuse_observations = []
         if self.enable_caching:
-            reuse_observations = self.block_pool.touch(new_computed_block_list)
+            self.block_pool.touch(
+                new_computed_block_list, request_id=request.request_id
+            )
         else:
             assert not any(new_computed_block_list), (
                 "Computed blocks should be empty when prefix caching is disabled"
@@ -317,7 +320,7 @@ class KVCacheManager:
         # Strict causal boundary: request t's victim selection above uses the
         # state produced by requests < t. Only now may t's resident-hit reuse
         # observations affect later requests.
-        self.block_pool.commit_adaptive_reuse_observations(reuse_observations)
+        self.block_pool.commit_adaptive_request(request.request_id)
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
@@ -338,6 +341,9 @@ class KVCacheManager:
     def finalize_adaptive_profile(self) -> None:
         self.block_pool.finalize_adaptive_profile()
 
+    def mark_adaptive_profile_incomplete(self, error: str) -> None:
+        self.block_pool.mark_adaptive_profile_incomplete(error)
+
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted
@@ -346,6 +352,7 @@ class KVCacheManager:
         Args:
             request: The request to free the blocks.
         """
+        self.block_pool.discard_adaptive_request(request.request_id)
         self.coordinator.free(request.request_id)
 
     def reset_prefix_cache(self) -> bool:

@@ -166,10 +166,16 @@ class BlockPool:
                 raise ValueError("adaptive WA requires an initial offline profile")
             self.adaptive_wa_profile = AdaptiveWAProfile.from_profile(
                 wa_offline_param_path,
-                alpha=adaptive_wa_config.get("alpha"),
-                half_life=adaptive_wa_config.get("half_life"),
+                mode=adaptive_wa_config.get("mode", "a"),
+                alpha_a=adaptive_wa_config.get("alpha_a"),
+                half_life_a=adaptive_wa_config.get("half_life_a"),
+                alpha_p=adaptive_wa_config.get("alpha_p"),
+                half_life_p=adaptive_wa_config.get("half_life_p"),
+                p_prior_strength=adaptive_wa_config.get("p_prior_strength", 32),
                 output_dir=adaptive_wa_config.get("output_dir"),
                 checkpoints=adaptive_wa_config.get("checkpoints", (0,)),
+                overwrite=adaptive_wa_config.get("overwrite", False),
+                source_trace_sha256=adaptive_wa_config.get("source_trace_sha256"),
             )
             self._wa_clock = time.monotonic
         if wa_offline_param_path:
@@ -222,9 +228,7 @@ class BlockPool:
                 block_hash_with_group_id
             )
             if self.kv_cache_diagnostics.enabled:
-                self.kv_cache_diagnostics.record_hash_lookup(
-                    block_hash_with_group_id
-                )
+                self.kv_cache_diagnostics.record_hash_lookup(block_hash_with_group_id)
             if not block:
                 return None
             cached_blocks.append(block)
@@ -274,6 +278,9 @@ class BlockPool:
                 block_hash, kv_cache_group_id
             )
             blk.block_hash = block_hash_with_group_id
+            if self.adaptive_wa_profile is not None:
+                blk.last_accessed = self._wa_clock()
+                blk.last_accessed_request_id = request.request_id
             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
@@ -329,17 +336,15 @@ class BlockPool:
                 self._maybe_evict_cached_block(block)
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
-                if self.adaptive_wa_profile is not None:
-                    block.last_accessed = self._wa_clock()
         else:
             for block in ret:
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
         return ret
 
-    def register_adaptive_workload(self, workload: str) -> None:
+    def begin_adaptive_request(self, request_id: str, workload: str) -> None:
         if self.adaptive_wa_profile is not None:
-            self.adaptive_wa_profile.register_workload(workload)
+            self.adaptive_wa_profile.begin_request(request_id, workload)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """
@@ -386,8 +391,8 @@ class BlockPool:
         return True
 
     def touch(
-        self, blocks: tuple[list[KVCacheBlock], ...]
-    ) -> list[tuple[str, float, float]]:
+        self, blocks: tuple[list[KVCacheBlock], ...], request_id: Optional[str] = None
+    ) -> None:
         """Touch a block increases its reference count by 1, and may remove
         the block from the free queue. This is used when a block is hit by
         another request with the same prefix.
@@ -395,7 +400,6 @@ class BlockPool:
         Args:
             blocks: A list of blocks to touch.
         """
-        observations: list[tuple[str, float, float]] = []
         for blocks_per_group in blocks:
             for block in blocks_per_group:
                 # ref_cnt=0 means this block is in the free list (i.e. eviction
@@ -405,33 +409,39 @@ class BlockPool:
                 if (
                     self.adaptive_wa_profile is not None
                     and previous_last_accessed > 0
+                    and request_id is not None
+                    and block.block_hash is not None
                 ):
-                    observations.append(
-                        (
-                            block.type_info,
-                            current_time - previous_last_accessed,
-                            current_time,
-                        )
+                    self.adaptive_wa_profile.record_reuse(
+                        request_id=request_id,
+                        logical_block=get_block_hash(block.block_hash),
+                        source_workload=block.type_info,
+                        reuse_delay=current_time - previous_last_accessed,
+                        source_request_id=block.last_accessed_request_id,
                     )
                 block.last_accessed = current_time
+                if request_id is not None:
+                    block.last_accessed_request_id = request_id
                 if block.ref_cnt == 0 and not block.is_null:
                     self.free_block_queue.remove(block)
                 block.ref_cnt += 1
-        return observations
 
-    def commit_adaptive_reuse_observations(
-        self, observations: list[tuple[str, float, float]]
-    ) -> None:
+    def commit_adaptive_request(self, request_id: str) -> None:
         if self.adaptive_wa_profile is None:
             return
-        for workload, reuse_delay, timestamp in observations:
-            self.adaptive_wa_profile.observe_reuse(
-                workload, reuse_delay, timestamp=timestamp
-            )
+        self.adaptive_wa_profile.commit_request(request_id)
+
+    def discard_adaptive_request(self, request_id: str) -> None:
+        if self.adaptive_wa_profile is not None:
+            self.adaptive_wa_profile.discard_request(request_id)
 
     def finalize_adaptive_profile(self) -> None:
         if self.adaptive_wa_profile is not None:
             self.adaptive_wa_profile.finalize()
+
+    def mark_adaptive_profile_incomplete(self, error: str) -> None:
+        if self.adaptive_wa_profile is not None:
+            self.adaptive_wa_profile.mark_incomplete(error)
 
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
         """Free a list of blocks. The blocks should be ordered by their
